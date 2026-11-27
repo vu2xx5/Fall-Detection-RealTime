@@ -1,0 +1,420 @@
+"""
+Production Real-Time Fall Detection System — Main Entrypoint.
+
+Pipeline:
+  1. Load `fall_bilstm_v2.pt` checkpoint metadata & rebuild `ImprovedBiLSTM` (108->96, 2L BiLSTM,
+     Attention + Max Pooling, dropout=0.35, threshold=0.4581, seq_len=30, stride=2).
+  2. Run `yolo11n-pose.pt` multi-person tracking (`persist=True`) on Webcam, RTSP, or local video.
+  3. Maintain per-person strided sliding windows, ignoring noisy/occluded frames (conf < 0.20),
+     computing exact 52-dim `normalize_frame` + 108-dim `build_features` standardized by (x - mean)/std.
+  4. Apply Kinematic Anti-ADL Filter (core velocity, torso angle rate `dangle`, aspect change `daspect`,
+     consecutive positive windows, and post-impact horizontal posture check).
+  5. Dispatch instant asynchronous Telegram photo alerts with 60s per-person cooldown.
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import sys
+import time
+from pathlib import Path
+
+import cv2
+import numpy as np
+from ultralytics import YOLO
+
+from anti_adl import MultiPersonFallTracker
+from config import SystemConfig
+from model import FallBiLSTMClassifier, resolve_device
+from stream_loader import VideoStreamReader
+from telegram_alert import TelegramAlertService
+from visualizer import render_frame_overlay
+
+
+def setup_logging(level: int = logging.INFO) -> None:
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s | %(levelname)-7s | %(name)s | %(message)s",
+        datefmt="%H:%M:%S",
+    )
+
+
+class FallDetectionEngine:
+    """End-to-end real-time multi-person fall detection orchestrator."""
+
+    def __init__(self, config: SystemConfig) -> None:
+        self.cfg = config
+        self.logger = logging.getLogger(self.__class__.__name__)
+
+        self.device = resolve_device(config.device)
+        self.device_str = str(self.device)
+
+        # 1. Load BiLSTM checkpoint & all embedded metadata
+        self.classifier = FallBiLSTMClassifier(
+            checkpoint_path=config.bilstm.checkpoint_path,
+            device=self.device,
+            override_threshold=config.bilstm.override_threshold,
+            override_seq_len=config.bilstm.override_seq_len,
+            override_frame_stride=config.bilstm.override_frame_stride,
+        )
+
+        # 2. Load YOLOv11n-Pose model (fall back to checkpoint pose_model name if custom path missing)
+        yolo_path = Path(config.pose.yolo_weights)
+        yolo_target = (
+            str(yolo_path) if yolo_path.exists() else self.classifier.meta.pose_model
+        )
+        self.logger.info("Loading YOLO pose model: %s on %s", yolo_target, self.device_str)
+        self.pose_model = YOLO(yolo_target)
+
+        # 3. Initialize per-person sliding window & Anti-ADL kinematic filter
+        self.fall_tracker = MultiPersonFallTracker(
+            classifier=self.classifier,
+            pose_cfg=config.pose,
+            bilstm_cfg=config.bilstm,
+            anti_adl_cfg=config.anti_adl,
+        )
+
+        # 4. Initialize asynchronous Telegram alert service (60s per-person cooldown)
+        self.alerter = TelegramAlertService(config.telegram)
+
+    def _extract_tracked_poses(
+        self, frame: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Run YOLOv11-Pose tracking and unpack (track_ids, bboxes_xyxy, keypoints_17x3)."""
+        results = self.pose_model.track(
+            source=frame,
+            persist=True,
+            tracker=self.cfg.pose.tracker_config,
+            conf=self.cfg.pose.det_conf,
+            iou=self.cfg.pose.det_iou,
+            imgsz=self.cfg.pose.imgsz,
+            device=self.device_str,
+            verbose=False,
+        )
+        if not results:
+            return (
+                np.empty((0,), dtype=np.int64),
+                np.empty((0, 4), dtype=np.float32),
+                np.empty((0, 17, 3), dtype=np.float32),
+            )
+
+        res = results[0]
+        if (
+            res.boxes is None
+            or res.boxes.id is None
+            or res.keypoints is None
+            or res.keypoints.data is None
+        ):
+            return (
+                np.empty((0,), dtype=np.int64),
+                np.empty((0, 4), dtype=np.float32),
+                np.empty((0, 17, 3), dtype=np.float32),
+            )
+
+        track_ids = res.boxes.id.int().detach().cpu().numpy().reshape(-1)
+        bboxes = res.boxes.xyxy.detach().cpu().numpy().astype(np.float32)
+        kpts = res.keypoints.data.detach().cpu().numpy().astype(np.float32)
+
+        if len(kpts) == 0 or kpts.ndim != 3 or kpts.shape[1] < 17 or kpts.shape[2] < 3:
+            return (
+                np.empty((0,), dtype=np.int64),
+                np.empty((0, 4), dtype=np.float32),
+                np.empty((0, 17, 3), dtype=np.float32),
+            )
+
+        n = min(len(track_ids), len(bboxes), len(kpts))
+        return track_ids[:n], bboxes[:n], kpts[:n, :17, :3]
+
+    def run(self, max_frames: int | None = None) -> dict[str, int]:
+        """
+        Execute the real-time inference loop on the configured video source.
+
+        Args:
+            max_frames: Optional frame cap (useful for testing/benchmarking).
+        Returns:
+            Summary counters dictionary (`frames`, `falls_confirmed`, `alerts_queued`).
+        """
+        writer: cv2.VideoWriter | None = None
+        frames_processed = 0
+        total_falls_confirmed = 0
+        total_alerts_queued = 0
+        ema_fps = 0.0
+
+        try:
+            with VideoStreamReader(
+                source=self.cfg.source,
+                reconnect_delay_seconds=self.cfg.display.rtsp_reconnect_delay_seconds,
+                max_reconnect_attempts=self.cfg.display.rtsp_max_reconnect_attempts,
+            ) as stream:
+                self.logger.info(
+                    "Started stream %s (%dx%d @ %.1f FPS)",
+                    self.cfg.source_label,
+                    stream.width,
+                    stream.height,
+                    stream.fps,
+                )
+
+                writer_initialized = False
+                writer_size: tuple[int, int] | None = None
+
+                while True:
+                    if max_frames is not None and frames_processed >= max_frames:
+                        break
+
+                    t_frame_start = time.perf_counter()
+                    ok, frame = stream.read()
+                    if not ok or frame is None:
+                        self.logger.info("End of video stream reached.")
+                        break
+
+                    frames_processed += 1
+                    now_wall = time.time()
+                    # Use stream timeline clock for local files so kinematic timers stay
+                    # FPS-accurate regardless of GPU/CPU playback speed; monotonic for live streams
+                    stream_clock = (
+                        time.monotonic()
+                        if stream.is_live
+                        else (frames_processed / max(stream.fps, 1.0))
+                    )
+
+                    # 1. Pose detection + multi-person ByteTrack
+                    track_ids, bboxes, kpts = self._extract_tracked_poses(frame)
+
+                    # 2. Per-person strided windowing + BiLSTM + Anti-ADL verification
+                    persons_ui, fall_events = self.fall_tracker.process_detections(
+                        track_ids=track_ids,
+                        bboxes_xyxy=bboxes,
+                        keypoints_batch=kpts,
+                        now_mono=stream_clock,
+                        now_wall=now_wall,
+                    )
+
+                    # 3. Update smoothed FPS & draw OpenCV overlay BEFORE snapshot capture
+                    inst_fps = 1.0 / max(time.perf_counter() - t_frame_start, 1e-4)
+                    ema_fps = (
+                        inst_fps
+                        if ema_fps == 0.0
+                        else (0.90 * ema_fps + 0.10 * inst_fps)
+                    )
+
+                    annotated = render_frame_overlay(
+                        frame=frame,
+                        persons=persons_ui,
+                        fps=ema_fps,
+                        threshold=self.classifier.meta.threshold,
+                        source_label=self.cfg.source_label,
+                        device_label=self.device_str,
+                        telegram_status=self.alerter.status_summary,
+                        min_kpt_conf=self.cfg.pose.min_keypoint_conf,
+                        draw_skeleton=self.cfg.display.draw_skeleton,
+                    )
+
+                    # Lazily initialize VideoWriter on the first frame using actual frame dimensions
+                    if self.cfg.display.save_output_path and not writer_initialized:
+                        writer_initialized = True
+                        out_path = Path(self.cfg.display.save_output_path)
+                        out_path.parent.mkdir(parents=True, exist_ok=True)
+                        out_w, out_h = int(frame.shape[1]), int(frame.shape[0])
+                        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+                        candidate_writer = cv2.VideoWriter(
+                            str(out_path),
+                            fourcc,
+                            stream.fps,
+                            (out_w, out_h),
+                        )
+                        if candidate_writer.isOpened():
+                            writer = candidate_writer
+                            writer_size = (out_w, out_h)
+                            self.logger.info(
+                                "Recording annotated video (%dx%d @ %.1f FPS) to: %s",
+                                out_w,
+                                out_h,
+                                stream.fps,
+                                out_path,
+                            )
+                        else:
+                            candidate_writer.release()
+                            self.logger.error(
+                                "Failed to open VideoWriter for output path: %s (%dx%d)",
+                                out_path,
+                                out_w,
+                                out_h,
+                            )
+
+                    # 4. Dispatch instant background Telegram alerts for newly confirmed falls
+                    for evt in fall_events:
+                        total_falls_confirmed += 1
+                        self.logger.warning(
+                            "FALL CONFIRMED | Person #%d | conf=%.4f | "
+                            "vel=%.3f | dangle=%.3f | daspect=%.3f",
+                            evt.person_id,
+                            evt.confidence,
+                            evt.kinematics.max_core_velocity,
+                            evt.kinematics.max_torso_angle_rate,
+                            evt.kinematics.max_damped_aspect_rate,
+                        )
+                        queued = self.alerter.trigger_alert(
+                            annotated_frame=annotated,
+                            person_id=evt.person_id,
+                            confidence=evt.confidence,
+                            source_label=self.cfg.source_label,
+                            torso_angle_rad=evt.kinematics.curr_torso_angle,
+                            aspect_ratio=evt.kinematics.curr_aspect,
+                            timestamp_wall=evt.timestamp_wall,
+                        )
+                        if queued:
+                            total_alerts_queued += 1
+
+                    if writer is not None:
+                        if writer_size is not None and (
+                            annotated.shape[1],
+                            annotated.shape[0],
+                        ) != writer_size:
+                            writer.write(cv2.resize(annotated, writer_size))
+                        else:
+                            writer.write(annotated)
+
+                    if self.cfg.display.show_window:
+                        cv2.imshow(self.cfg.display.window_name, annotated)
+                        key = cv2.waitKey(1) & 0xFF
+                        if key in (ord("q"), 27):  # 'q' or ESC
+                            self.logger.info("Stop requested by user keypress.")
+                            break
+                        try:
+                            if (
+                                cv2.getWindowProperty(
+                                    self.cfg.display.window_name,
+                                    cv2.WND_PROP_VISIBLE,
+                                )
+                                < 1
+                            ):
+                                self.logger.info("Stop requested: display window closed.")
+                                break
+                        except cv2.error:
+                            self.logger.info("Stop requested: display window closed.")
+                            break
+
+        finally:
+            if writer is not None:
+                writer.release()
+            if self.cfg.display.show_window:
+                cv2.destroyAllWindows()
+                cv2.waitKey(1)
+            self.alerter.close()
+
+        return {
+            "frames": frames_processed,
+            "falls_confirmed": total_falls_confirmed,
+            "alerts_queued": total_alerts_queued,
+        }
+
+
+def parse_args(argv: list[str] | None = None) -> SystemConfig:
+    cfg = SystemConfig()
+    parser = argparse.ArgumentParser(
+        description="Real-Time Fall Detection System (YOLOv11n-Pose + ImprovedBiLSTM v2)"
+    )
+    parser.add_argument(
+        "--source",
+        type=str,
+        default=None,
+        help="Video source: webcam index (e.g. '0'), RTSP URL, or path to local video file.",
+    )
+    parser.add_argument(
+        "--checkpoint",
+        type=str,
+        default=None,
+        help="Path to fall_bilstm_v2.pt checkpoint.",
+    )
+    parser.add_argument(
+        "--yolo-weights",
+        type=str,
+        default=None,
+        help="Path or model name for YOLOv11 pose weights (default: yolo11n-pose.pt).",
+    )
+    parser.add_argument(
+        "--device",
+        type=str,
+        default=None,
+        help="Inference device: 'auto', 'cuda', 'mps', or 'cpu'.",
+    )
+    parser.add_argument(
+        "--threshold",
+        type=float,
+        default=None,
+        help="Optional override for BiLSTM decision threshold (checkpoint default: 0.4581).",
+    )
+    parser.add_argument(
+        "--telegram-token",
+        type=str,
+        default=None,
+        help="Telegram Bot API token (overrides config.py / env var).",
+    )
+    parser.add_argument(
+        "--telegram-chat-id",
+        type=str,
+        default=None,
+        help="Telegram destination chat ID (overrides config.py / env var).",
+    )
+    parser.add_argument(
+        "--no-telegram",
+        action="store_true",
+        help="Disable Telegram alert dispatching.",
+    )
+    parser.add_argument(
+        "--no-display",
+        action="store_true",
+        help="Run headless without opening an OpenCV GUI window.",
+    )
+    parser.add_argument(
+        "--save-output",
+        type=str,
+        default=None,
+        help="Optional output .mp4 path to save the annotated video stream.",
+    )
+
+    args = parser.parse_args(argv)
+
+    if args.source is not None:
+        src = args.source.strip()
+        if not src:
+            parser.error("--source cannot be empty.")
+        cfg.source = int(src) if (src.isascii() and src.isdigit()) else src
+    if args.checkpoint is not None:
+        cfg.bilstm.checkpoint_path = args.checkpoint
+    if args.yolo_weights is not None:
+        cfg.pose.yolo_weights = args.yolo_weights
+    if args.device is not None:
+        cfg.device = args.device
+    if args.threshold is not None:
+        if not np.isfinite(args.threshold) or not (0.0 < args.threshold < 1.0):
+            parser.error(
+                f"--threshold must be strictly between 0.0 and 1.0 (got {args.threshold})."
+            )
+        cfg.bilstm.override_threshold = float(args.threshold)
+    if args.telegram_token is not None:
+        cfg.telegram.bot_token = args.telegram_token
+    if args.telegram_chat_id is not None:
+        cfg.telegram.chat_id = args.telegram_chat_id
+    if args.no_telegram:
+        cfg.telegram.enabled = False
+    if args.no_display:
+        cfg.display.show_window = False
+    if args.save_output is not None:
+        cfg.display.save_output_path = args.save_output
+
+    return cfg
+
+
+def main(argv: list[str] | None = None) -> int:
+    setup_logging()
+    config = parse_args(argv)
+    engine = FallDetectionEngine(config)
+    summary = engine.run()
+    logging.getLogger("main").info("Session finished: %s", summary)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
