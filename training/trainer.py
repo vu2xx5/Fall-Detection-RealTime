@@ -1,0 +1,766 @@
+"""
+Multi-Seed Trainer, Source-Balanced + 2-Stage Hard Negative Mining loop,
+and 2-Level Evaluation (Raw Window-Level + End-to-End Anti-ADL OOD).
+"""
+
+from __future__ import annotations
+
+import copy
+import gc
+import json
+import random
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+import torch.nn as nn
+from sklearn.metrics import (
+    average_precision_score,
+    confusion_matrix,
+    f1_score,
+    precision_score,
+    recall_score,
+    roc_auc_score,
+)
+from sklearn.model_selection import StratifiedGroupKFold
+from torch.utils.data import DataLoader
+
+from anti_adl import MultiPersonFallTracker
+from config import AntiADLConfig, BiLSTMConfig, PoseTrackingConfig
+from model import resolve_device
+from training.config import TrainConfig
+from training.datasets import (
+    DynamicSourceHNMSampler,
+    RawMemmapFallDataset,
+    compute_mean_std_from_raw_chunked,
+)
+from training.losses import (
+    AsymmetricFocalHNMWithLogitsLoss,
+    TemperatureScaler,
+    choose_threshold_precision_aware,
+    sweep_thresholds_by_beta,
+)
+from training.models import build_model
+
+
+def seed_everything(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+@torch.inference_mode()
+def predict_logits(model: nn.Module, loader: DataLoader, device: torch.device) -> np.ndarray:
+    model.eval()
+    chunks = []
+    for batch in loader:
+        xb = batch[0].to(device, non_blocking=True)
+        logits = model(xb).detach().cpu().numpy().reshape(-1)
+        chunks.append(logits)
+    return np.concatenate(chunks, axis=0).astype(np.float32) if chunks else np.empty((0,), dtype=np.float32)
+
+
+def sigmoid_np(logits: np.ndarray, temperature: float = 1.0) -> np.ndarray:
+    scaled = np.clip(np.asarray(logits, dtype=np.float64) / max(float(temperature), 1e-4), -40.0, 40.0)
+    return (1.0 / (1.0 + np.exp(-scaled))).astype(np.float32)
+
+
+def compute_metrics_dict(
+    y: np.ndarray,
+    probs: np.ndarray,
+    threshold: float,
+    groups: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """Compute comprehensive window-level, confusion-matrix, and video-event metrics."""
+    y_arr = np.asarray(y, dtype=np.int64).reshape(-1)
+    p_arr = np.asarray(probs, dtype=np.float32).reshape(-1)
+    pred = (p_arr >= float(threshold)).astype(np.int64)
+
+    has_both = len(np.unique(y_arr)) > 1
+    cm = confusion_matrix(y_arr, pred, labels=[0, 1])
+    tn, fp, fn, tp = [int(v) for v in cm.ravel()]
+
+    event_recall_val = float("nan")
+    adl_fa_val = float("nan")
+    if groups is not None:
+        g_arr = np.asarray(groups)
+        ev_hits, adl_alarms = [], []
+        for g in np.unique(g_arr):
+            m = g_arr == g
+            if y_arr[m].max() > 0:
+                ev_hits.append(int(np.any((pred[m] == 1) & (y_arr[m] == 1))))
+            else:
+                adl_alarms.append(int(np.any(pred[m] == 1)))
+        if ev_hits:
+            event_recall_val = float(np.mean(ev_hits))
+        if adl_alarms:
+            adl_fa_val = float(np.mean(adl_alarms))
+
+    return {
+        "pr_auc": float(average_precision_score(y_arr, p_arr)) if has_both else float("nan"),
+        "roc_auc": float(roc_auc_score(y_arr, p_arr)) if has_both else float("nan"),
+        "recall": float(recall_score(y_arr, pred, zero_division=0)),
+        "precision": float(precision_score(y_arr, pred, zero_division=0)),
+        "f1": float(f1_score(y_arr, pred, zero_division=0)),
+        "threshold": float(threshold),
+        "event_recall": event_recall_val,
+        "adl_video_false_alarm": adl_fa_val,
+        "tn": tn,
+        "fp": fp,
+        "fn": fn,
+        "tp": tp,
+        "fpr": float(fp / max(fp + tn, 1)),
+    }
+
+
+def evaluate_detailed(
+    y: np.ndarray,
+    probs: np.ndarray,
+    threshold: float,
+    groups: np.ndarray,
+    sources: np.ndarray | None = None,
+    quality: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """Evaluate overall, per-source, and occlusion-bucket metrics."""
+    report: dict[str, Any] = {
+        "overall": compute_metrics_dict(y, probs, threshold, groups),
+        "per_source": {},
+        "occlusion_recall": {},
+    }
+    if sources is not None:
+        src_arr = np.asarray(sources)
+        for src in np.unique(src_arr):
+            m = src_arr == src
+            report["per_source"][str(src)] = compute_metrics_dict(
+                y[m], probs[m], threshold, groups[m]
+            )
+    if quality is not None:
+        q = np.asarray(quality, dtype=np.float32)
+        pred = (probs >= float(threshold)).astype(np.int64)
+        for name, mask in (
+            ("low_lt_0.35", q < 0.35),
+            ("mid_0.35_0.65", (q >= 0.35) & (q < 0.65)),
+            ("high_ge_0.65", q >= 0.65),
+        ):
+            if np.any(mask) and len(np.unique(y[mask])) > 1:
+                report["occlusion_recall"][name] = {
+                    "n": int(mask.sum()),
+                    "recall": float(recall_score(y[mask], pred[mask], zero_division=0)),
+                    "precision": float(precision_score(y[mask], pred[mask], zero_division=0)),
+                }
+    return report
+
+
+def evaluate_ood_with_anti_adl(
+    ood_videos: list[dict[str, Any]],
+    classifier: Any,
+    fps: float = 30.0,
+    pose_cfg: PoseTrackingConfig | None = None,
+    bilstm_cfg: BiLSTMConfig | None = None,
+    anti_adl_cfg: AntiADLConfig | None = None,
+) -> dict[str, Any]:
+    """
+    Quantitatively evaluate End-to-End (Model + 3-Stage Anti-ADL Filter) on full OOD videos
+    (e.g. all 30 SAFER Non-Lab videos) using `MultiPersonFallTracker`.
+    """
+    p_cfg = pose_cfg or PoseTrackingConfig()
+    b_cfg = bilstm_cfg or BiLSTMConfig()
+    a_cfg = anti_adl_cfg or AntiADLConfig()
+
+    fall_videos_total = 0
+    fall_videos_detected = 0
+    adl_videos_total = 0
+    adl_videos_false_alarm = 0
+    total_false_alerts_on_adl_segments = 0
+    per_video: list[dict[str, Any]] = []
+
+    for vid in ood_videos:
+        tracker = MultiPersonFallTracker(classifier, p_cfg, b_cfg, a_cfg)
+        kpts_seq = vid["keypoints"]  # (T, 17, 3)
+        labels = vid["labels"]       # (T,)
+        has_fall = bool(vid["has_fall"])
+
+        triggered_frames: list[int] = []
+        for f_idx in range(len(kpts_seq)):
+            kpts = kpts_seq[f_idx]
+            valid = (kpts[:, 2] >= p_cfg.min_keypoint_conf) & (kpts[:, 0] > 0) & (kpts[:, 1] > 0)
+            if np.any(valid):
+                x1, y1 = float(kpts[valid, 0].min()) - 8.0, float(kpts[valid, 1].min()) - 8.0
+                x2, y2 = float(kpts[valid, 0].max()) + 8.0, float(kpts[valid, 1].max()) + 8.0
+            else:
+                x1, y1, x2, y2 = 0.0, 0.0, 1.0, 1.0
+            bbox = np.array([[x1, y1, x2, y2]], dtype=np.float32)
+            t_sec = (f_idx + 1) / float(fps)
+            _, events = tracker.process_detections(
+                track_ids=np.array([1], dtype=np.int64),
+                bboxes_xyxy=bbox,
+                keypoints_batch=kpts[None, :, :],
+                now_mono=t_sec,
+                now_wall=1700000000.0 + t_sec,
+            )
+            if events:
+                triggered_frames.append(f_idx)
+
+        if has_fall:
+            fall_videos_total += 1
+            # Count true hit if alert fires during or within 3s (90 frames) after annotated fall
+            fall_indices = np.nonzero(labels > 0)[0]
+            f_min = max(0, int(fall_indices.min()) - 30)
+            f_max = min(len(labels) - 1, int(fall_indices.max()) + 90)
+            hit = any(f_min <= tf <= f_max for tf in triggered_frames)
+            if hit:
+                fall_videos_detected += 1
+            spurious = sum(1 for tf in triggered_frames if not (f_min <= tf <= f_max))
+            total_false_alerts_on_adl_segments += spurious
+        else:
+            adl_videos_total += 1
+            if triggered_frames:
+                adl_videos_false_alarm += 1
+                total_false_alerts_on_adl_segments += len(triggered_frames)
+
+        per_video.append(
+            {
+                "frame_dir": vid["frame_dir"],
+                "has_fall": has_fall,
+                "alerts": len(triggered_frames),
+                "alert_frames": triggered_frames,
+            }
+        )
+
+    tp_events = fall_videos_detected
+    fp_events = total_false_alerts_on_adl_segments
+    event_recall = float(fall_videos_detected / max(fall_videos_total, 1)) if fall_videos_total else float("nan")
+    event_precision = float(tp_events / max(tp_events + fp_events, 1)) if (tp_events + fp_events) else 1.0
+    adl_fa_rate = float(adl_videos_false_alarm / max(adl_videos_total, 1)) if adl_videos_total else 0.0
+
+    return {
+        "videos_total": len(ood_videos),
+        "fall_videos_total": fall_videos_total,
+        "fall_videos_detected": fall_videos_detected,
+        "adl_videos_total": adl_videos_total,
+        "adl_videos_false_alarm": adl_videos_false_alarm,
+        "event_recall": event_recall,
+        "event_precision": event_precision,
+        "adl_video_false_alarm_rate": adl_fa_rate,
+        "spurious_alerts_total": fp_events,
+        "per_video": per_video,
+    }
+
+
+def _clean_json(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {str(k): _clean_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_clean_json(v) for v in obj]
+    if isinstance(obj, (np.floating, float)):
+        return float(obj) if np.isfinite(obj) else None
+    if isinstance(obj, (np.integer, int)):
+        return int(obj)
+    if isinstance(obj, np.ndarray):
+        return _clean_json(obj.tolist())
+    return obj
+
+
+def train_single_seed(
+    seed: int,
+    X_raw: np.ndarray,
+    y_all: np.ndarray,
+    groups: np.ndarray,
+    sources: np.ndarray,
+    tr_idx: np.ndarray,
+    va_idx: np.ndarray,
+    cfg: TrainConfig,
+    device: torch.device,
+    verbose: bool = True,
+) -> dict[str, Any]:
+    """Train one seed with Focal Loss + 2-Stage HNM + Source Balancing + Domain Augmentation."""
+    seed_everything(seed)
+    ytr, yva = y_all[tr_idx], y_all[va_idx]
+    str_tr = sources[tr_idx]
+
+    sampler: DynamicSourceHNMSampler | None = None
+    if cfg.use_source_balanced_sampler:
+        sampler = DynamicSourceHNMSampler(
+            y_train=ytr,
+            sources_train=str_tr,
+            source_target_weights=cfg.source_target_weights,
+            target_pos_ratio=cfg.target_pos_ratio,
+            num_samples=min(cfg.epoch_samples, max(len(tr_idx), cfg.batch_size * 4)),
+            seed=seed,
+        )
+        mean, std = compute_mean_std_from_raw_chunked(
+            X_raw, tr_idx, chunk_size=cfg.chunk_size, sample_weights=sampler.base_weights
+        )
+    else:
+        mean, std = compute_mean_std_from_raw_chunked(X_raw, tr_idx, chunk_size=cfg.chunk_size)
+
+    train_ds = RawMemmapFallDataset(
+        X_raw, y_all, mean, std, indices=tr_idx, train=True, aug_cfg=cfg.aug
+    )
+    val_ds = RawMemmapFallDataset(
+        X_raw, y_all, mean, std, indices=va_idx, train=False
+    )
+
+    pin_mem = device.type == "cuda"
+    train_dl = DataLoader(
+        train_ds,
+        batch_size=cfg.batch_size,
+        sampler=sampler,
+        shuffle=(sampler is None),
+        num_workers=cfg.num_workers,
+        pin_memory=pin_mem,
+    )
+    val_dl = DataLoader(
+        val_ds,
+        batch_size=cfg.eval_batch_size,
+        shuffle=False,
+        num_workers=cfg.num_workers,
+        pin_memory=pin_mem,
+    )
+
+    # Negative-only loader for Epoch-Level Curriculum Hard Negative Mining
+    neg_local_indices = np.nonzero(ytr == 0)[0]
+    neg_global_indices = tr_idx[neg_local_indices]
+    neg_eval_dl: DataLoader | None = None
+    if sampler is not None and cfg.loss_hnm.use_epoch_hnm and len(neg_global_indices) > 0:
+        neg_eval_ds = RawMemmapFallDataset(
+            X_raw, y_all, mean, std, indices=neg_global_indices, train=False
+        )
+        neg_eval_dl = DataLoader(
+            neg_eval_ds,
+            batch_size=cfg.eval_batch_size,
+            shuffle=False,
+            num_workers=cfg.num_workers,
+            pin_memory=pin_mem,
+        )
+
+    model = build_model(
+        model_name=cfg.model_name,
+        in_dim=cfg.in_dim,
+        hidden=cfg.hidden,
+        dropout=cfg.dropout,
+        **cfg.model_kwargs,
+    ).to(device)
+
+    criterion = AsymmetricFocalHNMWithLogitsLoss(cfg.loss_hnm)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
+    if cfg.scheduler == "cosine":
+        scheduler: Any = torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer, T_max=max(cfg.epochs, 1), eta_min=cfg.lr * 0.05
+        )
+    else:
+        scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+            optimizer, mode="max", factor=0.5, patience=3
+        )
+
+    best_ap = -1.0
+    best_state: dict[str, torch.Tensor] | None = None
+    best_val_logits: np.ndarray | None = None
+    best_epoch = 0
+    bad_epochs = 0
+    history: list[dict[str, float]] = []
+
+    for ep in range(1, cfg.epochs + 1):
+        # Level B: Refresh Hard Negative Mining weights periodically after warmup
+        hnm_stats: dict[str, float] = {}
+        if (
+            sampler is not None
+            and neg_eval_dl is not None
+            and ep >= cfg.loss_hnm.hnm_start_epoch
+            and (ep - cfg.loss_hnm.hnm_start_epoch) % max(cfg.loss_hnm.hnm_refresh_every, 1) == 0
+        ):
+            neg_logits = predict_logits(model, neg_eval_dl, device)
+            neg_probs = sigmoid_np(neg_logits)
+            hnm_stats = sampler.update_hard_negatives(
+                local_neg_indices=neg_local_indices,
+                neg_probs=neg_probs,
+                prob_thresh=cfg.loss_hnm.hnm_prob_thresh,
+                boost_scale=cfg.loss_hnm.hnm_boost_scale,
+                max_boost=cfg.loss_hnm.hnm_max_boost,
+            )
+
+        model.train()
+        total_loss = 0.0
+        total_seen = 0
+        for xb, yb in train_dl:
+            xb = xb.to(device, non_blocking=True)
+            yb = yb.to(device, non_blocking=True)
+            optimizer.zero_grad(set_to_none=True)
+            logits = model(xb)
+            loss = criterion(logits, yb)
+            loss.backward()
+            nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
+            optimizer.step()
+            total_loss += float(loss.item()) * len(xb)
+            total_seen += len(xb)
+
+        val_logits = predict_logits(model, val_dl, device)
+        val_probs = sigmoid_np(val_logits)
+        val_ap = float(average_precision_score(yva, val_probs)) if len(np.unique(yva)) > 1 else 0.0
+
+        if cfg.scheduler == "cosine":
+            scheduler.step()
+        else:
+            scheduler.step(val_ap)
+
+        ep_rec = {
+            "epoch": ep,
+            "train_loss": total_loss / max(total_seen, 1),
+            "val_pr_auc": val_ap,
+            "lr": float(optimizer.param_groups[0]["lr"]),
+            **hnm_stats,
+        }
+        history.append(ep_rec)
+        if verbose:
+            hnm_msg = (
+                f" | HNM_hard={int(hnm_stats['hard_neg_count'])} ({hnm_stats['hard_neg_ratio']*100:.1f}%)"
+                if hnm_stats
+                else ""
+            )
+            print(
+                f"[seed={seed}] Epoch {ep:02d}/{cfg.epochs} | "
+                f"loss={ep_rec['train_loss']:.4f} | val_PR_AUC={val_ap:.4f}{hnm_msg}"
+            )
+
+        if val_ap > best_ap + 1e-5:
+            best_ap = val_ap
+            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            best_val_logits = val_logits.copy()
+            best_epoch = ep
+            bad_epochs = 0
+        else:
+            bad_epochs += 1
+            if bad_epochs >= cfg.patience:
+                break
+
+    if best_state is None:
+        best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+        best_val_logits = predict_logits(model, val_dl, device)
+        best_epoch = len(history)
+
+    model.load_state_dict(best_state)
+
+    # Calibrate probabilities via Temperature Scaling on Validation logits
+    temperature = 1.0
+    if cfg.loss_hnm.use_temperature_scaling and best_val_logits is not None:
+        scaler = TemperatureScaler()
+        temperature = scaler.fit(best_val_logits, yva)
+
+    val_probs_cal = sigmoid_np(best_val_logits, temperature=temperature)
+    threshold = choose_threshold_precision_aware(
+        yva,
+        val_probs_cal,
+        groups=groups[va_idx],
+        beta=cfg.loss_hnm.threshold_beta,
+        min_event_recall=cfg.loss_hnm.min_val_event_recall,
+    )
+    beta_thresholds = sweep_thresholds_by_beta(
+        yva,
+        val_probs_cal,
+        groups=groups[va_idx],
+        betas=cfg.loss_hnm.threshold_sweep_betas,
+        min_event_recall=cfg.loss_hnm.min_val_event_recall,
+    )
+    val_metrics = compute_metrics_dict(yva, val_probs_cal, threshold, groups[va_idx])
+
+    gc.collect()
+    return {
+        "seed": seed,
+        "model": model,
+        "state_dict": best_state,
+        "mean": mean,
+        "std": std,
+        "temperature": float(temperature),
+        "threshold": float(threshold),
+        "beta_thresholds": beta_thresholds,
+        "best_epoch": int(best_epoch),
+        "epochs_used": len(history),
+        "val_metrics": val_metrics,
+        "history": history,
+    }
+
+
+def _aggregate_seed_metrics(seed_metrics_list: list[dict[str, Any]]) -> dict[str, dict[str, float]]:
+    keys = ("pr_auc", "roc_auc", "recall", "precision", "f1", "event_recall", "fp", "fpr")
+    agg: dict[str, dict[str, float]] = {}
+    for k in keys:
+        vals = [float(m[k]) for m in seed_metrics_list if k in m and m[k] is not None and np.isfinite(m[k])]
+        if vals:
+            agg[k] = {
+                "mean": float(np.mean(vals)),
+                "std": float(np.std(vals)),
+                "min": float(np.min(vals)),
+                "max": float(np.max(vals)),
+            }
+    return agg
+
+
+def run_multiseed_experiment(
+    X_raw: np.ndarray,
+    y_all: np.ndarray,
+    groups: np.ndarray,
+    sources: np.ndarray,
+    quality: np.ndarray,
+    cfg: TrainConfig,
+    save_dir: str | Path,
+    ood_raw: np.ndarray | None = None,
+    ood_y: np.ndarray | None = None,
+    ood_groups: np.ndarray | None = None,
+    ood_videos: list[dict[str, Any]] | None = None,
+    device: str | torch.device = "auto",
+    verbose: bool = True,
+) -> dict[str, Any]:
+    """
+    Execute full Multi-Seed experiment (Directions 02 + 03):
+      1. Fixed outer `StratifiedGroupKFold(n_splits=5, random_state=42)` test split.
+      2. Train N seeds with Source Balancing + Focal Loss + 2-Stage HNM + Domain Aug.
+      3. Report per-seed + `mean ± std` + Multi-Seed Ensemble across Internal & OOD sets.
+      4. Save both `fall_bilstm_v3_best.pt` (single best) & `fall_bilstm_v3_ensemble.pt`.
+    """
+    dev = device if isinstance(device, torch.device) else resolve_device(device)
+    out_dir = Path(save_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    _, source_ids = np.unique(sources, return_inverse=True)
+    strat_target = source_ids * 2 + y_all
+
+    outer = StratifiedGroupKFold(
+        n_splits=cfg.outer_splits, shuffle=True, random_state=cfg.outer_seed
+    )
+    train_val_idx, test_idx = next(outer.split(np.zeros(len(y_all)), strat_target, groups))
+    if verbose:
+        print(
+            f"Outer Split | Train+Val: {len(train_val_idx)} | Test: {len(test_idx)} | "
+            f"Test Fall: {int(y_all[test_idx].sum())} | Test Groups: {len(np.unique(groups[test_idx]))}"
+        )
+
+    y_test = y_all[test_idx]
+    g_test = groups[test_idx]
+    s_test = sources[test_idx]
+    q_test = quality[test_idx]
+
+    seed_results: list[dict[str, Any]] = []
+    test_probs_per_seed: list[np.ndarray] = []
+    ood_probs_per_seed: list[np.ndarray] = []
+
+    inner_folds = list(
+        StratifiedGroupKFold(
+            n_splits=cfg.inner_splits, shuffle=True, random_state=cfg.outer_seed
+        ).split(np.zeros(len(train_val_idx)), strat_target[train_val_idx], groups[train_val_idx])
+    )
+
+    for s_i, seed in enumerate(cfg.seeds):
+        # Cycle inner CV folds across seeds for true cross-fold ensemble diversity
+        tr_rel, va_rel = inner_folds[s_i % len(inner_folds)]
+        tr_idx = train_val_idx[tr_rel]
+        va_idx = train_val_idx[va_rel]
+
+        res = train_single_seed(
+            seed=seed,
+            X_raw=X_raw,
+            y_all=y_all,
+            groups=groups,
+            sources=sources,
+            tr_idx=tr_idx,
+            va_idx=va_idx,
+            cfg=cfg,
+            device=dev,
+            verbose=verbose,
+        )
+
+        # Evaluate this seed on outer Test set
+        test_dl = DataLoader(
+            RawMemmapFallDataset(X_raw, y_all, res["mean"], res["std"], indices=test_idx, train=False),
+            batch_size=cfg.eval_batch_size,
+            shuffle=False,
+            num_workers=cfg.num_workers,
+        )
+        test_logits = predict_logits(res["model"], test_dl, dev)
+        test_probs = sigmoid_np(test_logits, temperature=res["temperature"])
+        test_probs_per_seed.append(test_probs)
+        test_eval = evaluate_detailed(y_test, test_probs, res["threshold"], g_test, s_test, q_test)
+        res["test_eval"] = test_eval
+
+        # Evaluate this seed on external OOD set if provided
+        if ood_raw is not None and ood_y is not None and ood_groups is not None:
+            ood_dl = DataLoader(
+                RawMemmapFallDataset(ood_raw, ood_y, res["mean"], res["std"], train=False),
+                batch_size=cfg.eval_batch_size,
+                shuffle=False,
+                num_workers=cfg.num_workers,
+            )
+            ood_logits = predict_logits(res["model"], ood_dl, dev)
+            ood_probs = sigmoid_np(ood_logits, temperature=res["temperature"])
+            ood_probs_per_seed.append(ood_probs)
+            res["ood_metrics"] = compute_metrics_dict(ood_y, ood_probs, res["threshold"], ood_groups)
+        else:
+            res["ood_metrics"] = None
+
+        if verbose:
+            tm = test_eval["overall"]
+            om = res["ood_metrics"]
+            ood_str = (
+                f" | OOD PR-AUC={om['pr_auc']:.4f} Prec={om['precision']*100:.2f}% Rec={om['recall']*100:.2f}%"
+                if om
+                else ""
+            )
+            print(
+                f"==> [seed={seed}] TEST PR-AUC={tm['pr_auc']:.4f} | Prec={tm['precision']*100:.2f}% | "
+                f"Rec={tm['recall']*100:.2f}% | F1={tm['f1']*100:.2f}% | FP={tm['fp']}{ood_str}"
+            )
+        seed_results.append(res)
+
+    # Aggregate Multi-Seed mean +/- std
+    test_agg = _aggregate_seed_metrics([r["test_eval"]["overall"] for r in seed_results])
+    ood_agg = (
+        _aggregate_seed_metrics([r["ood_metrics"] for r in seed_results if r["ood_metrics"]])
+        if ood_probs_per_seed
+        else None
+    )
+
+    # Multi-Seed Ensemble probability averaging (using median calibrated Val threshold)
+    ens_threshold = float(np.median([r["threshold"] for r in seed_results]))
+    ens_test_probs = np.mean(np.stack(test_probs_per_seed, axis=0), axis=0).astype(np.float32)
+    ens_test_eval = evaluate_detailed(y_test, ens_test_probs, ens_threshold, g_test, s_test, q_test)
+
+    ens_ood_metrics = None
+    if ood_probs_per_seed and ood_y is not None and ood_groups is not None:
+        ens_ood_probs = np.mean(np.stack(ood_probs_per_seed, axis=0), axis=0).astype(np.float32)
+        ens_ood_metrics = compute_metrics_dict(ood_y, ens_ood_probs, ens_threshold, ood_groups)
+
+    # Identify best single seed by Validation PR-AUC
+    best_idx = int(np.argmax([r["val_metrics"]["pr_auc"] for r in seed_results]))
+    best_res = seed_results[best_idx]
+
+    # Collect top-50 Hard Negative Test FP indices for Explainability error analysis
+    neg_test_mask = y_test == 0
+    neg_test_indices = np.nonzero(neg_test_mask)[0]
+    top_fp_records: list[dict[str, Any]] = []
+    if len(neg_test_indices) > 0:
+        order_fp = neg_test_indices[np.argsort(-ens_test_probs[neg_test_indices])[:50]]
+        for local_i in order_fp:
+            top_fp_records.append(
+                {
+                    "test_local_idx": int(local_i),
+                    "global_idx": int(test_idx[local_i]),
+                    "source": str(s_test[local_i]),
+                    "group": str(g_test[local_i]),
+                    "prob": float(ens_test_probs[local_i]),
+                }
+            )
+
+    # Save Single Best Model checkpoint (`fall_bilstm_v3_best.pt`)
+    best_ckpt_path = out_dir / "fall_bilstm_v3_best.pt"
+    best_artifact = {
+        "is_ensemble": False,
+        "model_type": cfg.model_name,
+        "seed": int(best_res["seed"]),
+        "state_dict": best_res["state_dict"],
+        "mean": best_res["mean"].astype(np.float32),
+        "std": best_res["std"].astype(np.float32),
+        "temperature": float(best_res["temperature"]),
+        "threshold": float(best_res["threshold"]),
+        "seq_len": int(cfg.seq_len),
+        "frame_stride": int(cfg.frame_stride),
+        "raw_dim": int(cfg.raw_dim),
+        "feature_dim": int(cfg.in_dim),
+        "pose_model": cfg.pose_model,
+        "feature_schema": cfg.feature_schema,
+        "cfg": {
+            "hidden": cfg.hidden,
+            "dropout": cfg.dropout,
+            "epochs": cfg.epochs,
+            "batch": cfg.batch_size,
+            "lr": cfg.lr,
+            "wd": cfg.weight_decay,
+            "model_name": cfg.model_name,
+        },
+        "test_metrics": _clean_json(best_res["test_eval"]["overall"]),
+        "ood_metrics": _clean_json(best_res["ood_metrics"]),
+        "multiseed_summary": _clean_json({"test": test_agg, "ood": ood_agg}),
+    }
+    torch.save(best_artifact, str(best_ckpt_path))
+
+    # Save Multi-Seed Ensemble checkpoint (`fall_bilstm_v3_ensemble.pt`)
+    ens_ckpt_path = out_dir / "fall_bilstm_v3_ensemble.pt"
+    members_payload = [
+        {
+            "seed": int(r["seed"]),
+            "state_dict": r["state_dict"],
+            "mean": r["mean"].astype(np.float32),
+            "std": r["std"].astype(np.float32),
+            "temperature": float(r["temperature"]),
+            "weight": float(1.0 / len(seed_results)),
+        }
+        for r in seed_results
+    ]
+    ens_artifact = {
+        "is_ensemble": True,
+        "model_type": cfg.model_name,
+        "state_dict": best_res["state_dict"],  # Backward-compatibility reference
+        "members": members_payload,
+        "mean": best_res["mean"].astype(np.float32),
+        "std": best_res["std"].astype(np.float32),
+        "temperature": 1.0,
+        "threshold": float(ens_threshold),
+        "seq_len": int(cfg.seq_len),
+        "frame_stride": int(cfg.frame_stride),
+        "raw_dim": int(cfg.raw_dim),
+        "feature_dim": int(cfg.in_dim),
+        "pose_model": cfg.pose_model,
+        "feature_schema": cfg.feature_schema,
+        "cfg": best_artifact["cfg"],
+        "test_metrics": _clean_json(ens_test_eval["overall"]),
+        "ood_metrics": _clean_json(ens_ood_metrics),
+        "multiseed_summary": _clean_json({"test": test_agg, "ood": ood_agg}),
+    }
+    torch.save(ens_artifact, str(ens_ckpt_path))
+
+    # Optional End-to-End OOD + Anti-ADL evaluation across full 30 SAFER Non-Lab videos
+    ood_anti_adl_best = None
+    ood_anti_adl_ens = None
+    if ood_videos:
+        from model import FallBiLSTMClassifier
+
+        clf_best = FallBiLSTMClassifier(best_ckpt_path, device=dev)
+        ood_anti_adl_best = evaluate_ood_with_anti_adl(ood_videos, clf_best)
+        clf_ens = FallBiLSTMClassifier(ens_ckpt_path, device=dev)
+        ood_anti_adl_ens = evaluate_ood_with_anti_adl(ood_videos, clf_ens)
+
+    report = _clean_json(
+        {
+            "config": cfg.to_dict(),
+            "best_seed": int(best_res["seed"]),
+            "artifacts": {
+                "single_best": str(best_ckpt_path),
+                "ensemble": str(ens_ckpt_path),
+            },
+            "multiseed_aggregate": {"test": test_agg, "ood": ood_agg},
+            "per_seed": [
+                {
+                    "seed": int(r["seed"]),
+                    "best_epoch": r["best_epoch"],
+                    "epochs_used": r["epochs_used"],
+                    "temperature": r["temperature"],
+                    "threshold": r["threshold"],
+                    "beta_thresholds": r["beta_thresholds"],
+                    "val_metrics": r["val_metrics"],
+                    "test_eval": r["test_eval"],
+                    "ood_metrics": r["ood_metrics"],
+                }
+                for r in seed_results
+            ],
+            "ensemble_test_eval": ens_test_eval,
+            "ensemble_ood_metrics": ens_ood_metrics,
+            "ood_anti_adl_best": ood_anti_adl_best,
+            "ood_anti_adl_ensemble": ood_anti_adl_ens,
+            "top_hard_negative_test_fps": top_fp_records,
+        }
+    )
+
+    report_path = out_dir / "v3_multiseed_report.json"
+    report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    return report
