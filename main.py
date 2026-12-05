@@ -25,11 +25,54 @@ import numpy as np
 from ultralytics import YOLO
 
 from anti_adl import MultiPersonFallTracker
-from config import SystemConfig
+from config import PROJECT_DIR, SystemConfig
+from edge_runtime import load_fall_classifier
 from model import FallBiLSTMClassifier, resolve_device
 from stream_loader import VideoStreamReader
 from telegram_alert import TelegramAlertService
 from visualizer import render_frame_overlay
+
+
+def _resolve_yolo_weights(weights_spec: str, fallback_model: str) -> str:
+    """Resolve YOLO weights against CWD and PROJECT_DIR without silently overriding explicit names."""
+    spec = str(weights_spec or "").strip()
+    proj_fallback = PROJECT_DIR / fallback_model
+    resolved_fallback = str(proj_fallback) if proj_fallback.exists() else fallback_model
+    if not spec:
+        return resolved_fallback
+
+    candidate = Path(spec)
+    if candidate.exists():
+        return str(candidate)
+
+    proj_candidate = PROJECT_DIR / spec
+    if proj_candidate.exists():
+        return str(proj_candidate)
+
+    # Preserve bare Ultralytics hub model names (e.g. 'yolo11m-pose.pt', 'yolo11l-pose.pt')
+    if candidate.parent == Path("."):
+        return spec
+
+    logging.getLogger("FallDetectionEngine").warning(
+        "Requested YOLO weights not found at %r; falling back to %r.",
+        spec,
+        resolved_fallback,
+    )
+    return resolved_fallback
+
+
+def _resolve_tracker_config(tracker_spec: str) -> str:
+    """Resolve tracker YAML path against CWD and PROJECT_DIR."""
+    spec = str(tracker_spec or "").strip()
+    if not spec:
+        return "bytetrack.yaml"
+    candidate = Path(spec)
+    if candidate.exists():
+        return str(candidate)
+    proj_candidate = PROJECT_DIR / spec
+    if proj_candidate.exists():
+        return str(proj_candidate)
+    return spec
 
 
 def setup_logging(level: int = logging.INFO) -> None:
@@ -50,22 +93,32 @@ class FallDetectionEngine:
         self.device = resolve_device(config.device)
         self.device_str = str(self.device)
 
-        # 1. Load BiLSTM checkpoint & all embedded metadata
-        self.classifier = FallBiLSTMClassifier(
+        # 1. Load classifier checkpoint (PyTorch single/ensemble .pt, ONNX .onnx, or TensorRT .engine)
+        self.classifier = load_fall_classifier(
             checkpoint_path=config.bilstm.checkpoint_path,
             device=self.device,
+            backend=config.bilstm.backend,
             override_threshold=config.bilstm.override_threshold,
             override_seq_len=config.bilstm.override_seq_len,
             override_frame_stride=config.bilstm.override_frame_stride,
         )
+        self.backend_name = getattr(self.classifier, "backend_name", "pytorch")
 
-        # 2. Load YOLOv11n-Pose model (fall back to checkpoint pose_model name if custom path missing)
-        yolo_path = Path(config.pose.yolo_weights)
-        yolo_target = (
-            str(yolo_path) if yolo_path.exists() else self.classifier.meta.pose_model
+        # 2. Load YOLOv11-Pose model (supports .pt, .onnx, and TensorRT .engine)
+        yolo_target = _resolve_yolo_weights(
+            config.pose.yolo_weights, self.classifier.meta.pose_model
         )
-        self.logger.info("Loading YOLO pose model: %s on %s", yolo_target, self.device_str)
-        self.pose_model = YOLO(yolo_target)
+        self._tracker_config = _resolve_tracker_config(config.pose.tracker_config)
+        self.logger.info(
+            "Loading YOLO pose model: %s on %s (classifier backend=%s)",
+            yolo_target,
+            self.device_str,
+            self.backend_name,
+        )
+        if str(yolo_target).lower().endswith((".onnx", ".engine", ".trt")):
+            self.pose_model = YOLO(yolo_target, task="pose")
+        else:
+            self.pose_model = YOLO(yolo_target)
 
         # 3. Initialize per-person sliding window & Anti-ADL kinematic filter
         self.fall_tracker = MultiPersonFallTracker(
@@ -73,10 +126,33 @@ class FallDetectionEngine:
             pose_cfg=config.pose,
             bilstm_cfg=config.bilstm,
             anti_adl_cfg=config.anti_adl,
+            collect_explanations=config.display.explain_hud,
         )
 
         # 4. Initialize asynchronous Telegram alert service (60s per-person cooldown)
         self.alerter = TelegramAlertService(config.telegram)
+
+        # 5. Pre-compile GPU/MPS/YOLO kernels once before reading frame 1 (avoids ~1s first-frame stall)
+        self._pre_warmup_models()
+
+    def _pre_warmup_models(self) -> None:
+        """Run a lightweight dummy pass on YOLO (predict, not track) and BiLSTM to warm shaders."""
+        try:
+            dummy_img = np.zeros((320, 320, 3), dtype=np.uint8)
+            self.pose_model.predict(
+                source=dummy_img,
+                imgsz=self.cfg.pose.imgsz,
+                conf=self.cfg.pose.det_conf,
+                device=self.device_str,
+                verbose=False,
+            )
+            dummy_seq = np.zeros(
+                (1, self.classifier.meta.seq_len, self.classifier.meta.feature_dim),
+                dtype=np.float32,
+            )
+            self.classifier.predict_standardized_batch(dummy_seq)
+        except Exception as exc:
+            self.logger.debug("Optional model pre-warmup skipped: %s", exc)
 
     def _extract_tracked_poses(
         self, frame: np.ndarray
@@ -85,7 +161,7 @@ class FallDetectionEngine:
         results = self.pose_model.track(
             source=frame,
             persist=True,
-            tracker=self.cfg.pose.tracker_config,
+            tracker=self._tracker_config,
             conf=self.cfg.pose.det_conf,
             iou=self.cfg.pose.det_iou,
             imgsz=self.cfg.pose.imgsz,
@@ -103,6 +179,7 @@ class FallDetectionEngine:
         if (
             res.boxes is None
             or res.boxes.id is None
+            or res.boxes.xyxy is None
             or res.keypoints is None
             or res.keypoints.data is None
         ):
@@ -112,19 +189,44 @@ class FallDetectionEngine:
                 np.empty((0, 17, 3), dtype=np.float32),
             )
 
-        track_ids = res.boxes.id.int().detach().cpu().numpy().reshape(-1)
+        raw_ids = res.boxes.id.detach().cpu().numpy().reshape(-1).astype(np.float64)
         bboxes = res.boxes.xyxy.detach().cpu().numpy().astype(np.float32)
         kpts = res.keypoints.data.detach().cpu().numpy().astype(np.float32)
 
-        if len(kpts) == 0 or kpts.ndim != 3 or kpts.shape[1] < 17 or kpts.shape[2] < 3:
+        if (
+            len(kpts) == 0
+            or kpts.ndim != 3
+            or kpts.shape[1] < 17
+            or kpts.shape[2] < 3
+            or bboxes.ndim != 2
+            or bboxes.shape[1] < 4
+        ):
             return (
                 np.empty((0,), dtype=np.int64),
                 np.empty((0, 4), dtype=np.float32),
                 np.empty((0, 17, 3), dtype=np.float32),
             )
 
-        n = min(len(track_ids), len(bboxes), len(kpts))
-        return track_ids[:n], bboxes[:n], kpts[:n, :17, :3]
+        n = min(len(raw_ids), len(bboxes), len(kpts))
+        if n == 0:
+            return (
+                np.empty((0,), dtype=np.int64),
+                np.empty((0, 4), dtype=np.float32),
+                np.empty((0, 17, 3), dtype=np.float32),
+            )
+
+        raw_ids = raw_ids[:n]
+        bboxes = bboxes[:n, :4]
+        kpts = kpts[:n, :17, :3]
+
+        valid_det = np.isfinite(raw_ids) & np.all(np.isfinite(bboxes), axis=1)
+        if not np.all(valid_det):
+            raw_ids = raw_ids[valid_det]
+            bboxes = bboxes[valid_det]
+            kpts = kpts[valid_det]
+
+        track_ids = np.rint(raw_ids).astype(np.int64)
+        return track_ids, bboxes, kpts
 
     def run(self, max_frames: int | None = None) -> dict[str, int]:
         """
@@ -157,6 +259,8 @@ class FallDetectionEngine:
 
                 writer_initialized = False
                 writer_size: tuple[int, int] | None = None
+                show_window = self.cfg.display.show_window
+                last_live_clock: float | None = None
 
                 while True:
                     if max_frames is not None and frames_processed >= max_frames:
@@ -167,16 +271,34 @@ class FallDetectionEngine:
                     if not ok or frame is None:
                         self.logger.info("End of video stream reached.")
                         break
+                    if (
+                        not isinstance(frame, np.ndarray)
+                        or frame.size == 0
+                        or frame.ndim < 2
+                        or frame.shape[0] == 0
+                        or frame.shape[1] == 0
+                    ):
+                        self.logger.warning("Skipping invalid/empty video frame.")
+                        continue
 
                     frames_processed += 1
                     now_wall = time.time()
                     # Use stream timeline clock for local files so kinematic timers stay
-                    # FPS-accurate regardless of GPU/CPU playback speed; monotonic for live streams
-                    stream_clock = (
-                        time.monotonic()
-                        if stream.is_live
-                        else (frames_processed / max(stream.fps, 1.0))
-                    )
+                    # FPS-accurate regardless of GPU/CPU playback speed; for live streams
+                    # guard monotonic timestamps against buffer catch-up bursts compressing dt.
+                    if stream.is_live:
+                        now_mono = time.monotonic()
+                        if last_live_clock is None:
+                            stream_clock = now_mono
+                        else:
+                            min_live_dt = 0.80 / max(stream.fps, 1.0)
+                            stream_clock = min(
+                                max(now_mono, last_live_clock + min_live_dt),
+                                now_mono + 0.75,
+                            )
+                        last_live_clock = stream_clock
+                    else:
+                        stream_clock = frames_processed / max(stream.fps, 1.0)
 
                     # 1. Pose detection + multi-person ByteTrack
                     track_ids, bboxes, kpts = self._extract_tracked_poses(frame)
@@ -204,26 +326,33 @@ class FallDetectionEngine:
                         fps=ema_fps,
                         threshold=self.classifier.meta.threshold,
                         source_label=self.cfg.source_label,
-                        device_label=self.device_str,
+                        device_label=f"{self.device_str}/{self.backend_name}",
                         telegram_status=self.alerter.status_summary,
                         min_kpt_conf=self.cfg.pose.min_keypoint_conf,
                         draw_skeleton=self.cfg.display.draw_skeleton,
+                        show_explain_hud=self.cfg.display.explain_hud,
                     )
 
                     # Lazily initialize VideoWriter on the first frame using actual frame dimensions
                     if self.cfg.display.save_output_path and not writer_initialized:
                         writer_initialized = True
                         out_path = Path(self.cfg.display.save_output_path)
-                        out_path.parent.mkdir(parents=True, exist_ok=True)
                         out_w, out_h = int(frame.shape[1]), int(frame.shape[0])
-                        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-                        candidate_writer = cv2.VideoWriter(
-                            str(out_path),
-                            fourcc,
-                            stream.fps,
-                            (out_w, out_h),
-                        )
-                        if candidate_writer.isOpened():
+                        try:
+                            out_path.parent.mkdir(parents=True, exist_ok=True)
+                            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+                            candidate_writer = cv2.VideoWriter(
+                                str(out_path),
+                                fourcc,
+                                stream.fps,
+                                (out_w, out_h),
+                            )
+                        except (OSError, cv2.error) as exc:
+                            self.logger.error(
+                                "Failed to initialize VideoWriter for %s: %s", out_path, exc
+                            )
+                            candidate_writer = None
+                        if candidate_writer is not None and candidate_writer.isOpened():
                             writer = candidate_writer
                             writer_size = (out_w, out_h)
                             self.logger.info(
@@ -234,7 +363,8 @@ class FallDetectionEngine:
                                 out_path,
                             )
                         else:
-                            candidate_writer.release()
+                            if candidate_writer is not None:
+                                candidate_writer.release()
                             self.logger.error(
                                 "Failed to open VideoWriter for output path: %s (%dx%d)",
                                 out_path,
@@ -262,6 +392,7 @@ class FallDetectionEngine:
                             torso_angle_rad=evt.kinematics.curr_torso_angle,
                             aspect_ratio=evt.kinematics.curr_aspect,
                             timestamp_wall=evt.timestamp_wall,
+                            now_mono=stream_clock,
                         )
                         if queued:
                             total_alerts_queued += 1
@@ -275,9 +406,17 @@ class FallDetectionEngine:
                         else:
                             writer.write(annotated)
 
-                    if self.cfg.display.show_window:
-                        cv2.imshow(self.cfg.display.window_name, annotated)
-                        key = cv2.waitKey(1) & 0xFF
+                    if show_window:
+                        try:
+                            cv2.imshow(self.cfg.display.window_name, annotated)
+                            key = cv2.waitKey(1) & 0xFF
+                        except cv2.error as exc:
+                            self.logger.warning(
+                                "OpenCV GUI display unavailable (%s); continuing in headless mode.",
+                                exc,
+                            )
+                            show_window = False
+                            continue
                         if key in (ord("q"), 27):  # 'q' or ESC
                             self.logger.info("Stop requested by user keypress.")
                             break
@@ -297,10 +436,16 @@ class FallDetectionEngine:
 
         finally:
             if writer is not None:
-                writer.release()
+                try:
+                    writer.release()
+                except Exception as exc:
+                    self.logger.warning("Error releasing VideoWriter: %s", exc)
             if self.cfg.display.show_window:
-                cv2.destroyAllWindows()
-                cv2.waitKey(1)
+                try:
+                    cv2.destroyAllWindows()
+                    cv2.waitKey(1)
+                except cv2.error:
+                    pass
             self.alerter.close()
 
         return {
@@ -331,13 +476,49 @@ def parse_args(argv: list[str] | None = None) -> SystemConfig:
         "--yolo-weights",
         type=str,
         default=None,
-        help="Path or model name for YOLOv11 pose weights (default: yolo11n-pose.pt).",
+        help="Path or model name for YOLOv11 pose weights (e.g. yolo11s-pose.pt, yolo11m-pose.pt).",
+    )
+    parser.add_argument(
+        "--imgsz",
+        type=int,
+        default=None,
+        help="YOLO inference resolution in pixels (default: 640; try 960 for wide/distant scenes).",
+    )
+    parser.add_argument(
+        "--det-conf",
+        type=float,
+        default=None,
+        help="YOLO person detection confidence floor (default: 0.15 for ByteTrack 2nd-stage recovery).",
+    )
+    parser.add_argument(
+        "--tracker",
+        type=str,
+        default=None,
+        help="Tracker YAML config path (default: bytetrack_fall.yaml).",
+    )
+    parser.add_argument(
+        "--warmup-steps",
+        type=int,
+        default=None,
+        help="Minimum strided frames before BiLSTM inference starts (default: 8 ≈ 0.5s at 30 FPS).",
     )
     parser.add_argument(
         "--device",
         type=str,
         default=None,
         help="Inference device: 'auto', 'cuda', 'mps', or 'cpu'.",
+    )
+    parser.add_argument(
+        "--backend",
+        type=str,
+        choices=["auto", "pytorch", "onnx", "tensorrt"],
+        default=None,
+        help="Classifier inference backend: 'auto' (by file extension), 'pytorch', 'onnx', or 'tensorrt'.",
+    )
+    parser.add_argument(
+        "--explain-hud",
+        action="store_true",
+        help="Enable realtime Temporal Attention sparkline and COCO-17 joint saliency overlay on HUD.",
     )
     parser.add_argument(
         "--threshold",
@@ -385,8 +566,28 @@ def parse_args(argv: list[str] | None = None) -> SystemConfig:
         cfg.bilstm.checkpoint_path = args.checkpoint
     if args.yolo_weights is not None:
         cfg.pose.yolo_weights = args.yolo_weights
+    if args.imgsz is not None:
+        if args.imgsz < 64:
+            parser.error(f"--imgsz must be >= 64 (got {args.imgsz}).")
+        cfg.pose.imgsz = int(args.imgsz)
+    if args.det_conf is not None:
+        if not np.isfinite(args.det_conf) or not (0.0 < args.det_conf < 1.0):
+            parser.error(
+                f"--det-conf must be strictly between 0.0 and 1.0 (got {args.det_conf})."
+            )
+        cfg.pose.det_conf = float(args.det_conf)
+    if args.tracker is not None:
+        cfg.pose.tracker_config = args.tracker
+    if args.warmup_steps is not None:
+        if args.warmup_steps < 2:
+            parser.error(f"--warmup-steps must be >= 2 (got {args.warmup_steps}).")
+        cfg.bilstm.min_warmup_steps = int(args.warmup_steps)
     if args.device is not None:
         cfg.device = args.device
+    if args.backend is not None:
+        cfg.bilstm.backend = args.backend
+    if args.explain_hud:
+        cfg.display.explain_hud = True
     if args.threshold is not None:
         if not np.isfinite(args.threshold) or not (0.0 < args.threshold < 1.0):
             parser.error(

@@ -8,12 +8,16 @@ and fall confidence scores in a non-blocking background worker thread.
 from __future__ import annotations
 
 import datetime as dt
+import json
 import logging
+import math
 import queue
+import re
 import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import quote
 
 import cv2
 import numpy as np
@@ -22,6 +26,76 @@ import requests
 from config import TelegramConfig
 
 logger = logging.getLogger(__name__)
+
+_MAX_CAPTION_LEN = 1024
+_MAX_RETRY_AFTER_SECONDS = 5.0
+_DEFAULT_MAX_SAVED_SNAPSHOTS = 1000
+_BOT_URL_TOKEN_RE = re.compile(r"(/bot)[^/\s]+(/)")
+
+
+def _clean_credential(value: object) -> str:
+    """Coerce configured credential (str/int/None) safely to a trimmed string."""
+    if value is None:
+        return ""
+    return str(value).strip()
+
+
+def _is_telegram_ok_response(resp: object) -> bool:
+    """Validate Telegram HTTP 200 JSON `{"ok": true}` while staying compatible with unit mocks."""
+    if getattr(resp, "status_code", None) != 200:
+        return False
+    try:
+        body = resp.json()  # type: ignore[attr-defined]
+    except (ValueError, TypeError):
+        return False
+    except Exception:
+        body = None
+    if isinstance(body, dict):
+        return body.get("ok") is True
+    raw_text = getattr(resp, "text", None)
+    if isinstance(raw_text, str):
+        try:
+            parsed = json.loads(raw_text)
+            return isinstance(parsed, dict) and parsed.get("ok") is True
+        except (ValueError, TypeError):
+            return False
+    return True
+
+
+def _extract_retry_after(resp: object) -> float:
+    """Parse Telegram HTTP 429 retry_after delay from JSON body or Retry-After header."""
+    delay: float | None = None
+    try:
+        body = resp.json()  # type: ignore[attr-defined]
+        if isinstance(body, dict):
+            params = body.get("parameters")
+            if isinstance(params, dict) and "retry_after" in params:
+                delay = float(params["retry_after"])
+    except Exception:
+        pass
+    if delay is None:
+        raw_text = getattr(resp, "text", None)
+        if isinstance(raw_text, str):
+            try:
+                parsed = json.loads(raw_text)
+                if isinstance(parsed, dict):
+                    params = parsed.get("parameters")
+                    if isinstance(params, dict) and "retry_after" in params:
+                        delay = float(params["retry_after"])
+            except Exception:
+                pass
+    if delay is None:
+        headers = getattr(resp, "headers", None)
+        if isinstance(headers, dict):
+            ra = headers.get("Retry-After") or headers.get("retry-after")
+            if ra is not None:
+                try:
+                    delay = float(ra)
+                except (TypeError, ValueError):
+                    pass
+    if delay is None or not math.isfinite(delay):
+        return 1.0
+    return max(0.0, min(delay, _MAX_RETRY_AFTER_SECONDS))
 
 PLACEHOLDER_TOKENS = {
     "",
@@ -49,6 +123,8 @@ class AlertPayload:
     torso_angle_deg: float
     aspect_ratio: float
     saved_path: str | None = None
+    reserved_mono: float | None = None
+    prev_mono: float | None = None
 
 
 class TelegramAlertService:
@@ -67,6 +143,7 @@ class TelegramAlertService:
         self._last_alert_mono_by_person: dict[int, float] = {}
         self._last_prune_mono: float = -1e9
         self._snapshot_seq: int = 0
+        self._max_saved_snapshots: int = _DEFAULT_MAX_SAVED_SNAPSHOTS
         self._queue: queue.Queue[AlertPayload | None] = queue.Queue(
             maxsize=max(1, cfg.max_queue_size)
         )
@@ -76,8 +153,18 @@ class TelegramAlertService:
         self._total_delivered = 0
         self._last_status_text = "READY" if self.is_configured else "CREDENTIALS UNSET"
 
+        self._snapshots_dir: Path | None = None
         if cfg.save_snapshots_dir:
-            Path(cfg.save_snapshots_dir).mkdir(parents=True, exist_ok=True)
+            snap_dir = Path(cfg.save_snapshots_dir)
+            try:
+                snap_dir.mkdir(parents=True, exist_ok=True)
+                self._snapshots_dir = snap_dir
+            except OSError as exc:
+                logger.warning(
+                    "Could not create snapshot directory %r (%s); continuing in-memory only.",
+                    cfg.save_snapshots_dir,
+                    exc,
+                )
 
         self._worker = threading.Thread(
             target=self._worker_loop,
@@ -98,8 +185,8 @@ class TelegramAlertService:
 
     @property
     def is_configured(self) -> bool:
-        token = (self.cfg.bot_token or "").strip()
-        chat_id = (self.cfg.chat_id or "").strip()
+        token = _clean_credential(self.cfg.bot_token)
+        chat_id = _clean_credential(self.cfg.chat_id)
         return (
             self.cfg.enabled
             and token not in PLACEHOLDER_TOKENS
@@ -113,10 +200,18 @@ class TelegramAlertService:
 
     def cooldown_remaining(self, person_id: int, now_mono: float | None = None) -> float:
         """Return remaining cooldown in seconds for `person_id` (0.0 if ready)."""
-        now = time.monotonic() if now_mono is None else now_mono
+        if now_mono is None:
+            now = time.monotonic()
+        else:
+            try:
+                now = float(now_mono)
+            except (TypeError, ValueError):
+                now = time.monotonic()
+            if not math.isfinite(now):
+                now = time.monotonic()
         with self._lock:
             last = self._last_alert_mono_by_person.get(person_id)
-            if last is None:
+            if last is None or not math.isfinite(last):
                 return 0.0
             rem = self.cfg.cooldown_seconds - (now - last)
             return max(0.0, rem)
@@ -132,34 +227,61 @@ class TelegramAlertService:
         expired = [
             pid
             for pid, ts in self._last_alert_mono_by_person.items()
-            if ts <= cutoff
+            if (not math.isfinite(ts)) or ts <= cutoff
         ]
         for pid in expired:
             del self._last_alert_mono_by_person[pid]
         self._last_prune_mono = mono_now
 
+    def _rollback_cooldown_locked(
+        self, person_id: int, reserved_mono: float, prev_mono: float | None
+    ) -> None:
+        """Restore prior cooldown state (caller must hold self._lock)."""
+        if self._last_alert_mono_by_person.get(person_id) == reserved_mono:
+            if prev_mono is None:
+                self._last_alert_mono_by_person.pop(person_id, None)
+            else:
+                self._last_alert_mono_by_person[person_id] = prev_mono
+
     def _rollback_cooldown(
         self, person_id: int, reserved_mono: float, prev_mono: float | None
     ) -> None:
-        """Restore prior cooldown state if an alert fails to encode or enqueue."""
+        """Restore prior cooldown state if an alert fails to encode, enqueue, or deliver."""
         with self._lock:
-            if self._last_alert_mono_by_person.get(person_id) == reserved_mono:
-                if prev_mono is None:
-                    self._last_alert_mono_by_person.pop(person_id, None)
-                else:
-                    self._last_alert_mono_by_person[person_id] = prev_mono
+            self._rollback_cooldown_locked(person_id, reserved_mono, prev_mono)
 
     def _redact_token(self, text: str) -> str:
-        """Mask the configured Telegram bot token in error/log strings."""
-        token = (self.cfg.bot_token or "").strip()
+        """Mask the configured Telegram bot token (raw or URL-encoded) in error/log strings."""
+        token = _clean_credential(self.cfg.bot_token)
         if token:
             text = text.replace(token, "***")
-        return text
+            for safe_chars in ("", ":"):
+                encoded = quote(token, safe=safe_chars)
+                if encoded and encoded != token:
+                    text = text.replace(encoded, "***")
+        return _BOT_URL_TOKEN_RE.sub(r"\1***\2", text)
 
     @staticmethod
     def _sanitize_md_code(value: str) -> str:
         """Strip/replace backticks and newlines so Markdown code spans remain valid."""
         return str(value).replace("`", "'").replace("\r", " ").replace("\n", " ")
+
+    def _prune_old_snapshots_if_needed(self) -> None:
+        """Cap local snapshot directory size during 24/7 operation."""
+        snap_dir = self._snapshots_dir
+        limit = self._max_saved_snapshots
+        if snap_dir is None or limit <= 0:
+            return
+        try:
+            files = sorted(
+                snap_dir.glob("fall_person*.jpg"),
+                key=lambda p: p.stat().st_mtime,
+            )
+            excess = len(files) - limit
+            for old_file in files[: max(0, excess)]:
+                old_file.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     def trigger_alert(
         self,
@@ -177,19 +299,40 @@ class TelegramAlertService:
 
         Returns:
             True if the alert passed cooldown and was queued for delivery;
-            False if suppressed by cooldown or queue backpressure.
+            False if suppressed by cooldown, invalid input, shutdown, or queue backpressure.
         """
         if not self.cfg.enabled or self._closing.is_set() or self._stop_event.is_set():
             return False
 
-        mono_now = time.monotonic() if now_mono is None else now_mono
-        wall_now = time.time() if timestamp_wall is None else timestamp_wall
+        # Validate timestamps before touching cooldown state
+        if now_mono is None:
+            mono_now = time.monotonic()
+        else:
+            try:
+                mono_now = float(now_mono)
+            except (TypeError, ValueError):
+                mono_now = time.monotonic()
+            if not math.isfinite(mono_now):
+                mono_now = time.monotonic()
+
+        try:
+            wall_now = time.time() if timestamp_wall is None else float(timestamp_wall)
+            if not math.isfinite(wall_now):
+                logger.error("Non-finite timestamp_wall for Person #%d; skipping alert.", person_id)
+                return False
+            dt_local = dt.datetime.fromtimestamp(wall_now).astimezone()
+        except (OSError, OverflowError, TypeError, ValueError) as exc:
+            logger.error("Invalid timestamp_wall for Person #%d: %s", person_id, exc)
+            return False
 
         with self._lock:
+            if self._closing.is_set() or self._stop_event.is_set():
+                return False
             self._prune_expired_cooldowns_locked(mono_now)
             prev_mono = self._last_alert_mono_by_person.get(person_id)
             if (
                 prev_mono is not None
+                and math.isfinite(prev_mono)
                 and (mono_now - prev_mono) < self.cfg.cooldown_seconds
             ):
                 remaining = self.cfg.cooldown_seconds - (mono_now - prev_mono)
@@ -204,9 +347,13 @@ class TelegramAlertService:
             self._snapshot_seq += 1
             snap_seq = self._snapshot_seq
 
-        dt_local = dt.datetime.fromtimestamp(wall_now).astimezone()
         ts_human = dt_local.strftime("%Y-%m-%d %H:%M:%S %Z")
         ts_file = f"{dt_local.strftime('%Y%m%d_%H%M%S')}_{dt_local.microsecond // 1000:03d}_{snap_seq:04d}"
+
+        if not isinstance(annotated_frame, np.ndarray) or annotated_frame.size == 0:
+            logger.error("Failed to JPEG-encode snapshot for Person #%d: invalid/empty frame", person_id)
+            self._rollback_cooldown(person_id, mono_now, prev_mono)
+            return False
 
         try:
             ok, enc = cv2.imencode(
@@ -214,7 +361,7 @@ class TelegramAlertService:
                 annotated_frame,
                 [int(cv2.IMWRITE_JPEG_QUALITY), int(self.cfg.jpeg_quality)],
             )
-        except cv2.error as exc:
+        except (cv2.error, TypeError, ValueError) as exc:
             logger.error("Failed to JPEG-encode snapshot for Person #%d: %s", person_id, exc)
             self._rollback_cooldown(person_id, mono_now, prev_mono)
             return False
@@ -224,40 +371,86 @@ class TelegramAlertService:
             return False
         jpeg_bytes = enc.tobytes()
 
+        safe_conf = float(confidence) if math.isfinite(float(confidence)) else 0.0
+        safe_angle = float(torso_angle_rad) if math.isfinite(float(torso_angle_rad)) else 0.0
+        safe_aspect = float(aspect_ratio) if math.isfinite(float(aspect_ratio)) else 0.0
+
         saved_path: str | None = None
-        if self.cfg.save_snapshots_dir:
-            out_file = (
-                Path(self.cfg.save_snapshots_dir)
-                / f"fall_person{person_id}_{ts_file}.jpg"
-            )
-            try:
-                out_file.write_bytes(jpeg_bytes)
-                saved_path = str(out_file)
-            except OSError as exc:
-                logger.warning("Could not save local alert snapshot: %s", exc)
+        out_file: Path | None = None
+        if self._snapshots_dir is not None:
+            out_file = self._snapshots_dir / f"fall_person{person_id}_{ts_file}.jpg"
+            saved_path = str(out_file)
 
         payload = AlertPayload(
             person_id=person_id,
-            confidence=float(confidence),
+            confidence=safe_conf,
             timestamp_str=ts_human,
             source_label=source_label,
             jpeg_bytes=jpeg_bytes,
-            torso_angle_deg=float(np.degrees(torso_angle_rad)),
-            aspect_ratio=float(aspect_ratio),
+            torso_angle_deg=float(np.degrees(safe_angle)),
+            aspect_ratio=safe_aspect,
             saved_path=saved_path,
+            reserved_mono=mono_now,
+            prev_mono=prev_mono,
         )
 
-        try:
-            self._queue.put_nowait(payload)
-            with self._lock:
+        # Atomically check shutdown state and enqueue under self._lock so close() cannot
+        # race ahead with sentinel None and strand an alert that returned True.
+        with self._lock:
+            if (
+                self._closing.is_set()
+                or self._stop_event.is_set()
+                or not self._worker.is_alive()
+            ):
+                self._rollback_cooldown_locked(person_id, mono_now, prev_mono)
+                return False
+            try:
+                self._queue.put_nowait(payload)
                 self._total_dispatched += 1
-            return True
-        except queue.Full:
-            self._rollback_cooldown(person_id, mono_now, prev_mono)
-            logger.warning(
-                "Telegram alert queue full; dropping alert for Person #%d", person_id
+            except queue.Full:
+                self._rollback_cooldown_locked(person_id, mono_now, prev_mono)
+                logger.warning(
+                    "Telegram alert queue full; dropping alert for Person #%d", person_id
+                )
+                return False
+
+        # Only persist snapshot to disk AFTER enqueue succeeds (prevents orphan JPEGs on queue.Full)
+        if out_file is not None:
+            try:
+                self._snapshots_dir.mkdir(parents=True, exist_ok=True)
+                out_file.write_bytes(jpeg_bytes)
+                if snap_seq % 50 == 0:
+                    self._prune_old_snapshots_if_needed()
+            except OSError as exc:
+                logger.warning("Could not save local alert snapshot: %s", exc)
+
+        return True
+
+    def _build_caption(self, payload: AlertPayload) -> str:
+        """Format Telegram Markdown caption strictly within the 1024-character API limit."""
+        safe_ts = self._sanitize_md_code(payload.timestamp_str)
+        safe_src = self._sanitize_md_code(payload.source_label)
+
+        def _render(src_text: str) -> str:
+            return (
+                "🚨 *FALL DETECTED*\n"
+                f"• *Person ID:* `#{payload.person_id}`\n"
+                f"• *Confidence:* `{payload.confidence * 100.0:.1f}%` (`{payload.confidence:.4f}`)\n"
+                f"• *Timestamp:* `{safe_ts}`\n"
+                f"• *Source:* `{src_text}`\n"
+                f"• *Posture:* `tilt={payload.torso_angle_deg:.0f}°, aspect={payload.aspect_ratio:.2f}`"
             )
-            return False
+
+        caption = _render(safe_src)
+        if len(caption) <= _MAX_CAPTION_LEN:
+            return caption
+
+        overhead = len(_render(""))
+        avail = _MAX_CAPTION_LEN - overhead
+        if avail >= 4:
+            truncated_src = safe_src[: avail - 3] + "..."
+            caption = _render(truncated_src)
+        return caption[:_MAX_CAPTION_LEN]
 
     def _send_telegram_photo(self, payload: AlertPayload) -> bool:
         """Execute blocking HTTP POST to Telegram Bot API inside worker thread."""
@@ -273,19 +466,12 @@ class TelegramAlertService:
                 self._last_status_text = f"DRY-RUN P#{payload.person_id}"
             return False
 
-        url = f"https://api.telegram.org/bot{self.cfg.bot_token.strip()}/sendPhoto"
-        safe_ts = self._sanitize_md_code(payload.timestamp_str)
-        safe_src = self._sanitize_md_code(payload.source_label)
-        caption = (
-            "🚨 *FALL DETECTED*\n"
-            f"• *Person ID:* `#{payload.person_id}`\n"
-            f"• *Confidence:* `{payload.confidence * 100.0:.1f}%` (`{payload.confidence:.4f}`)\n"
-            f"• *Timestamp:* `{safe_ts}`\n"
-            f"• *Source:* `{safe_src}`\n"
-            f"• *Posture:* `tilt={payload.torso_angle_deg:.0f}°, aspect={payload.aspect_ratio:.2f}`"
-        )
+        token = _clean_credential(self.cfg.bot_token)
+        chat_id = _clean_credential(self.cfg.chat_id)
+        url = f"https://api.telegram.org/bot{token}/sendPhoto"
+        caption = self._build_caption(payload)
         data = {
-            "chat_id": self.cfg.chat_id.strip(),
+            "chat_id": chat_id,
             "caption": caption,
             "parse_mode": "Markdown",
         }
@@ -297,14 +483,30 @@ class TelegramAlertService:
             )
         }
 
-        try:
-            resp = requests.post(
-                url,
-                data=data,
-                files=files,
-                timeout=self.cfg.request_timeout_seconds,
-            )
-            if resp.status_code == 200:
+        max_attempts = 2  # Allow 1 automatic retry for HTTP 429 rate limits
+        for attempt in range(max_attempts):
+            try:
+                resp = requests.post(
+                    url,
+                    data=data,
+                    files=files,
+                    timeout=self.cfg.request_timeout_seconds,
+                )
+            except requests.RequestException as exc:
+                logger.error(
+                    "Telegram network error for Person #%d: %s",
+                    payload.person_id,
+                    self._redact_token(str(exc)),
+                )
+                with self._lock:
+                    self._last_status_text = "NET ERR"
+                if payload.reserved_mono is not None:
+                    self._rollback_cooldown(
+                        payload.person_id, payload.reserved_mono, payload.prev_mono
+                    )
+                return False
+
+            if resp.status_code == 200 and _is_telegram_ok_response(resp):
                 with self._lock:
                     self._total_delivered += 1
                     self._last_status_text = f"SENT P#{payload.person_id}"
@@ -315,23 +517,46 @@ class TelegramAlertService:
                 )
                 return True
 
+            if resp.status_code == 429 and attempt + 1 < max_attempts:
+                retry_after = _extract_retry_after(resp)
+                logger.warning(
+                    "Telegram rate limited (HTTP 429) for Person #%d; retrying after %.2fs.",
+                    payload.person_id,
+                    retry_after,
+                )
+                if retry_after > 0.0 and self._stop_event.wait(retry_after):
+                    break
+                continue
+
+            if 500 <= resp.status_code < 600 and attempt + 1 < max_attempts:
+                logger.warning(
+                    "Telegram server error (HTTP %d) for Person #%d; retrying once...",
+                    resp.status_code,
+                    payload.person_id,
+                )
+                if self._stop_event.wait(0.25):
+                    break
+                continue
+
+            raw_text = resp.text if isinstance(getattr(resp, "text", None), str) else str(resp)
             logger.error(
                 "Telegram API error (HTTP %d): %s",
                 resp.status_code,
-                self._redact_token(resp.text[:300]),
+                self._redact_token(raw_text[:300]),
             )
             with self._lock:
-                self._last_status_text = f"HTTP {resp.status_code} ERR"
+                self._last_status_text = (
+                    "INVALID RESP" if resp.status_code == 200 else f"HTTP {resp.status_code} ERR"
+                )
+            if payload.reserved_mono is not None:
+                self._rollback_cooldown(
+                    payload.person_id, payload.reserved_mono, payload.prev_mono
+                )
             return False
-        except requests.RequestException as exc:
-            logger.error(
-                "Telegram network error for Person #%d: %s",
-                payload.person_id,
-                self._redact_token(str(exc)),
-            )
-            with self._lock:
-                self._last_status_text = "NET ERR"
-            return False
+
+        if payload.reserved_mono is not None:
+            self._rollback_cooldown(payload.person_id, payload.reserved_mono, payload.prev_mono)
+        return False
 
     def _worker_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -351,19 +576,32 @@ class TelegramAlertService:
 
             try:
                 self._send_telegram_photo(item)
+            except Exception as exc:
+                logger.exception(
+                    "Unexpected error in TelegramAlertWorker for Person #%d: %s",
+                    item.person_id,
+                    self._redact_token(str(exc)),
+                )
+                if self.is_configured and item.reserved_mono is not None:
+                    self._rollback_cooldown(
+                        item.person_id, item.reserved_mono, item.prev_mono
+                    )
+                with self._lock:
+                    self._last_status_text = "WORKER ERR"
             finally:
                 self._queue.task_done()
 
     def close(self, drain_timeout: float = 5.0) -> None:
         """Flush queued alerts on graceful shutdown."""
-        if self._stop_event.is_set():
-            return
-        self._closing.set()
-        try:
-            self._queue.put_nowait(None)
-        except queue.Full:
-            # Queue is full; worker will drain all pending items and exit on Empty
-            # once _closing is set without dropping queued alerts.
-            pass
+        with self._lock:
+            if self._closing.is_set() or self._stop_event.is_set():
+                return
+            self._closing.set()
+            try:
+                self._queue.put_nowait(None)
+            except queue.Full:
+                # Queue is full; worker will drain all pending items and exit on Empty
+                # once _closing is set without dropping queued alerts.
+                pass
         self._worker.join(timeout=drain_timeout)
         self._stop_event.set()

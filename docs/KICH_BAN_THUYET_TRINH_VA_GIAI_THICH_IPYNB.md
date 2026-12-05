@@ -24,7 +24,7 @@
 > **Phân công đều cho nhóm 3 người (mỗi người đúng 4 slide):**
 > - **Thành viên 1 (Slide 1 – 4, ~3,5 phút):** Mở đầu, bài toán thực tế, kiến trúc End-to-End & dữ liệu đa nguồn chống rò rỉ.
 > - **Thành viên 2 (Slide 5 – 8, ~4 phút):** 108 đặc trưng & `ImprovedBiLSTM`, kết quả Test nội bộ, đường cong huấn luyện 19 Epoch + ma trận nhầm lẫn/che khuất & kiểm thử ngoài miền OOD.
-> - **Thành viên 3 (Slide 9 – 12, ~4 phút):** Bộ lọc Anti-ADL 3 tầng + 119 test tự động, triển khai hệ thống thực tế từ `fall_bilstm_v2.pt` (HUD & Telegram), đề xuất kỹ thuật & kế hoạch Tuần 10–14.
+> - **Thành viên 3 (Slide 9 – 12, ~4 phút):** Bộ lọc Anti-ADL 3 tầng + {{TEST_COUNT}} test tự động & kiểm chứng video thực tế, triển khai hệ thống từ `fall_bilstm_v2.pt` (HUD & Telegram), đề xuất kỹ thuật & kế hoạch Tuần 10–14.
 > - Nói chậm, rõ chữ, nhìn thầy cô/khán giả; **không đọc nguyên văn slide** mà chỉ vào con số nổi bật rồi diễn giải ngắn gọn.
 
 ---
@@ -32,7 +32,7 @@
 ### Slide 1 — Trang bìa (~30 giây)
 **Lời thuyết trình:**
 > "Em xin chào thầy và các bạn. Em đại diện nhóm gồm Trần Quang Vũ, Trần Quang Minh và Nguyễn Minh Quân, dưới sự hướng dẫn của thầy Lê Xuân Hiền, xin trình bày báo cáo giữa kỳ đề tài: **Hệ thống Phát hiện Té ngã và Cảnh báo Thời gian thực**.
-> Hệ thống của nhóm kết hợp **YOLOv11n-Pose** để trích khung xương đa người, mô hình chuỗi thời gian nhẹ **ImprovedBiLSTM**, bộ lọc động học **Anti-ADL** chống báo động giả và gửi ảnh cảnh báo tức thời qua **Telegram**."
+> Hệ thống của nhóm kết hợp **YOLOv11-Pose** (tự ưu tiên bản `yolo11s-pose.pt`, tự lùi về `yolo11n-pose.pt`) để trích khung xương đa người, mô hình chuỗi thời gian nhẹ **ImprovedBiLSTM**, bộ lọc động học **Anti-ADL** chống báo động giả và gửi ảnh cảnh báo tức thời qua **Telegram**."
 
 ---
 
@@ -54,8 +54,8 @@
 **Lời thuyết trình:**
 > "Đây là luồng xử lý thực tế gồm **5 bước** đang chạy trong mã nguồn của nhóm:
 > - **Bước 1 — Luồng Video (`stream_loader.py`):** Đọc Webcam hoặc camera RTSP ở độ trễ thấp, tự kết nối lại khi rớt mạng và ẩn mật khẩu URL.
-> - **Bước 2 — Pose & Tracking (`main.py`):** Dùng **YOLOv11n-Pose** lấy 17 khớp xương COCO cho từng người và gắn ID bằng **ByteTrack**, bổ sung cơ chế **tự nối lại ID trong 1 giây** khi người ngã đột ngột làm tracker nhảy ID.
-> - **Bước 3 — Trích xuất Chuỗi (`features.py`):** Gom **30 bước** với `stride = 2` (tương đương ~2 giây ở 30 FPS) và biến đổi thành **108 đặc trưng động học**.
+> - **Bước 2 — Pose & Tracking (`main.py` + `bytetrack_fall.yaml`):** Dùng **YOLOv11-Pose** (tự ưu tiên `yolo11s-pose.pt`, fallback `yolo11n-pose.pt`, `det_conf = 0,15`) lấy 17 khớp xương COCO cho từng người và gắn ID bằng **ByteTrack tùy chỉnh (`new_track_thresh = 0,18`, `track_buffer = 45`)**, bổ sung **tự nối lại ID trong 1,0 giây**, **chống cướp ID người đứng cạnh** và **phục hồi ngã mờ chuyển động trong 3,5 giây**.
+> - **Bước 3 — Trích xuất Chuỗi (`features.py`):** Gom **30 bước** với `stride = 2` (khởi động nhanh sau `8` bước `≈ 0,5 giây`, đầy cửa sổ ~2 giây ở 30 FPS) và biến đổi thành **108 đặc trưng động học**.
 > - **Bước 4 — Phân loại Sâu (`model.py`):** Đưa qua **ImprovedBiLSTM** với ngưỡng **`0,4581`** tối ưu theo F2-score.
 > - **Bước 5 — Anti-ADL & Cảnh báo (`anti_adl.py` + `telegram_alert.py`):** Lọc động học triệt tiêu báo giả rồi gửi ảnh chụp trực tiếp về Telegram với thời gian nghỉ **60 giây/người**."
 
@@ -115,9 +115,9 @@
 > "Để chặn báo giả ADL trước khi gửi Telegram, nhóm xây dựng **bộ lọc động học Anti-ADL 3 tầng** trong `anti_adl.py` và `features.py`:
 > - **Tầng 1 — Động học nhanh:** Yêu cầu vận tốc khớp lõi **`≥ 0,085`**, hông có di chuyển thực sự **`≥ 0,015`** (chặn ngả ghế hay cúi bàn làm việc), kết hợp tốc độ xoay thân chiều dương **`dangle > 0`** (bỏ qua chiều đứng dậy) hoặc mở rộng khung bao `daspect`.
 > - **Tầng 2 — Bền vững thời gian:** Cần tối thiểu **3 cửa sổ liên tiếp** vượt ngưỡng và tư thế **nằm ngang sau va chạm (`≥ 3/6 bước`)**, loại ngay cú ngồi nhanh hay cúi nhặt đồ.
-> - **Tầng 3 — Chống nhiễu & Đứt ID:** Lọc nhiễu khung lỗi (`< 4` khớp hoặc `conf < 0,20`) nhưng vẫn hỗ trợ tốt **ngã nửa thân** khi chân bị khuất, đồng thời tự nối lại ID ByteTrack trong **1,0 giây**.
+> - **Tầng 3 — Chống nhiễu, Đứt ID & Mờ chuyển động:** Lọc nhiễu khung lỗi (`< 4` khớp hoặc `conf < 0,20`) nhưng vẫn hỗ trợ tốt **ngã nửa thân** khi chân bị khuất, tự nối lại ID ByteTrack trong **1,0 giây** kèm **chống cướp ID người đứng cạnh**, và **phục hồi ca ngã mờ chuyển động trong 3,5 giây** (`blur_fall_relink_seconds = 3,5s`).
 >
-> Ở phía dưới là 3 trạng thái render thực tế từ `visualizer.py`: `NORMAL`, `ADL FILTERED` (chặn cú cúi chậm dù BiLSTM đoán `p = 0,61`) và `FALL DETECTED`. Nhóm đã xây dựng và vượt qua **119/119 test `pytest`** cùng **5/5 `verify_pipeline.py`**: bắt đúng 100% ngã toàn thân, nửa thân, xe lăn và **0 báo giả** trên các bẫy ADL khó."
+> Ở phía dưới là 3 trạng thái render thực tế từ `visualizer.py`: `NORMAL`, `ADL FILTERED` (chặn cú cúi chậm dù BiLSTM đoán `p = 0,61`) và `FALL DETECTED`. Nhóm đã xây dựng và vượt qua **{{TEST_COUNT}}/{{TEST_COUNT}} test `pytest`** cùng **5/5 `verify_pipeline.py`**: bắt đúng 100% ngã toàn thân, nửa thân, xe lăn và **0 báo giả** trên các bẫy ADL khó; trên video thực tế `test2.mp4` hệ thống xác nhận đúng ca ngã của `Person #1` lúc ~11,87s (`conf = 0,995`, 0 báo giả) ở **~42 FPS trên Apple MPS**, đồng thời ghi nhận giới hạn OOD với tình huống trẻ ngồi xe tập đi lăn cầu thang góc nhìn từ trần (`test3.mp4`)."
 
 ---
 
@@ -125,7 +125,7 @@
 **Lời thuyết trình:**
 > "Từ file trọng số huấn luyện trên Colab, nhóm đóng gói **`fall_bilstm_v2.pt` (1,74 MB)** thành một gói triển khai tự mô tả gồm **12 metadata**: ngoài `state_dict` (`30` tensor, `432.034` tham số), file chứa sẵn `mean/std` 108 chiều, `threshold = 0,4581`, `seq_len = 30`, `frame_stride = 2` và chuỗi hợp đồng `feature_schema`. Nhờ đó khi chạy thực tế, đầu vào khớp **bit-for-bit (`max_abs_diff = 0,0`)** với lúc huấn luyện.
 >
-> Hệ thống phần mềm được tổ chức sạch thành **8 module Python** xoay quanh `main.py` — chạy mượt trên cả GPU, Apple Silicon (`mps`) và CPU. Ở góc phải là giao diện HUD render thực tế từ `visualizer.py` với 5 màu trạng thái rõ ràng và mẫu tin nhắn **Telegram bất đồng bộ**: ảnh nén JPEG mất dưới 1 ms rồi đẩy sang hàng đợi nền gửi HTTP, giữ **cooldown 60 giây riêng từng người** và tự lưu ảnh dự phòng vào `alerts/` nên không bao giờ làm giật video."
+> Hệ thống phần mềm được tổ chức sạch thành **8 module Python** xoay quanh `main.py` kèm cấu hình tracker **`bytetrack_fall.yaml`** — tự làm nóng (pre-warmup) mô hình lúc khởi động, chỉ cần `8` bước đệm (`WARMUP x/8`, `~0,5s`) là bắt đầu suy luận, chạy mượt ~42 FPS trên Apple Silicon (`mps`), CUDA và CPU. Ở góc phải là giao diện HUD render thực tế từ `visualizer.py` với **6 trạng thái rõ ràng**, nhãn tự kẹp sát mép phải không bị cắt chữ, và mẫu tin nhắn **Telegram bất đồng bộ**: ảnh nén JPEG mất dưới 1 ms rồi đẩy sang hàng đợi nền gửi HTTP, giữ **cooldown 60 giây riêng từng người** và tự lưu ảnh dự phòng vào `alerts/` nên không bao giờ làm giật video."
 
 ---
 
@@ -145,7 +145,7 @@
 > - **Tuần 10–11:** Bổ sung Baseline ML truyền thống, chạy đa seed và huấn luyện thử nghiệm ST-GCN / Transformer trên cùng bộ chia.
 > - **Tuần 12:** Tối ưu Focal Loss, Hard Negative Mining, Domain Augmentation và đo định lượng Anti-ADL trên toàn bộ 30 video OOD.
 > - **Tuần 13:** Triển khai diễn giải Attention / SHAP, tinh chỉnh Anti-ADL thực tế và tối ưu suy luận ONNX.
-> - **Tuần 14:** Đánh giá tổng thể, hoàn thiện demo thực tế và báo cáo cuối kỳ. Toàn bộ mã nguồn và 119 bài test đã được nhóm công khai tại **`github.com/vu2xx5/Fall-Detection-RealTime`**.
+> - **Tuần 14:** Đánh giá tổng thể, hoàn thiện demo thực tế và báo cáo cuối kỳ. Toàn bộ mã nguồn và {{TEST_COUNT}} bài test đã được nhóm công khai tại **`github.com/vu2xx5/Fall-Detection-RealTime`**.
 >
 > Phần trình bày của nhóm em đến đây là kết thúc. Em cảm ơn thầy và các bạn đã lắng nghe, rất mong nhận được câu hỏi và góp ý từ thầy cô ạ!"
 ---
@@ -375,7 +375,7 @@ Khác với cách lưu chỉ có trọng số (`torch.save(model.state_dict())`)
 | 6 | `frame_stride` | `2` | Nhịp lấy mẫu khung hình hợp lệ (`1` mẫu mỗi `2` khung). |
 | 7 | `raw_dim` | `52` | Kiểm tra số chiều thô của `normalize_frame`. |
 | 8 | `feature_dim` | `108` | Khởi tạo `in_dim = 108` cho lớp chiếu đầu tiên của `ImprovedBiLSTM`. |
-| 9 | `pose_model` | `"yolo11n-pose.pt"` | Tên trọng số YOLO Pose tương thích (dùng làm fallback nếu thiếu đường dẫn tùy chỉnh). |
+| 9 | `pose_model` | `"yolo11n-pose.pt"` | Tên trọng số YOLO Pose tương thích dùng làm fallback cuối nếu không có cả `yolo11s-pose.pt` lẫn `yolo11n-pose.pt` cục bộ. |
 | 10 | `feature_schema` | `"xy34+confidence17+mask17+aspect+velocity34+visible+mean_conf+angle+dangle+daspect"` | Hợp đồng kiểm tra đối chiếu với `EXPECTED_FEATURE_SCHEMA` trong `model.py`. |
 | 11 | `cfg` | `{'epochs': 60, 'patience': 8, 'batch': 64, 'lr': 0.001, 'wd': 0.001, 'hidden': 96, 'dropout': 0.35}` | Đọc `hidden=96`, `dropout=0.35` để dựng lại kiến trúc mạng y hệt bản train. |
 | 12 | `test_metrics` | Dict 8 chỉ số đánh giá Test tổng thể (`pr_auc: 0.8875`, `roc_auc: 0.9838`, …) | Lưu vết chất lượng phiên bản mô hình ngay trong file checkpoint. |
@@ -388,9 +388,9 @@ Khác với cách lưu chỉ có trọng số (`torch.save(model.state_dict())`)
 
 ```mermaid
 flowchart LR
-    S1["1. VideoStreamReader (stream_loader.py) · Webcam / RTSP / MP4"] --> S2["2. YOLOv11n-Pose + ByteTrack (main.py) · 17 khớp COCO + Track ID"]
-    S2 --> S3["3. Relink ID & Lọc nhiễu (anti_adl.py + features.py) · Nối ID 1s"]
-    S3 --> S4["4. Cửa sổ 30×52 → 108 chiều (features.py) · Khớp bit-for-bit Colab"]
+    S1["1. VideoStreamReader (stream_loader.py) · Webcam / RTSP / MP4"] --> S2["2. YOLOv11-Pose (s/n) + bytetrack_fall.yaml (main.py) · 17 khớp COCO + Track ID"]
+    S2 --> S3["3. Relink ID (1s / Blur 3,5s) & Lọc nhiễu (anti_adl.py + features.py)"]
+    S3 --> S4["4. Cửa sổ 30×52 (warmup=8) → 108 chiều (features.py) · Khớp bit-for-bit Colab"]
     S4 --> S5["5. ImprovedBiLSTM Batch (model.py + fall_bilstm_v2.pt) · Z-score + Sigmoid"]
     S5 --> S6["6. Bộ lọc Anti-ADL 3 tầng (anti_adl.py) · Động học + 3 win + Nằm 3/6"]
     S6 --> S7["7. Visualizer HUD & Telegram (visualizer.py + telegram_alert.py) · Cooldown 60s"]
@@ -400,25 +400,30 @@ flowchart LR
 1. `config.py` tự động đọc file `.env` cục bộ (nếu có) bằng hàm `_load_dotenv()` thuần chuẩn Python để nạp `TELEGRAM_BOT_TOKEN` và `TELEGRAM_CHAT_ID` mà không lộ khóa bí mật trong code Git.
 2. `FallDetectionEngine.__init__` gọi `resolve_device("auto")` tự ưu tiên phần cứng theo thứ tự **`cuda` → `mps` (Apple Silicon) → `cpu`**.
 3. `FallBiLSTMClassifier` mở `fall_bilstm_v2.pt`, đọc `cfg` (`hidden=96`, `dropout=0.35`), `feature_dim=108`, kiểm tra khớp `feature_schema`, dựng lại `ImprovedBiLSTM`, nạp trọng số `strict=True` và chuyển sang chế độ suy luận `model.eval()` kết hợp `@torch.inference_mode()`.
-4. Tải `yolo11n-pose.pt`, khởi tạo `MultiPersonFallTracker` và `TelegramAlertService`.
+4. Nạp trọng số **YOLOv11-Pose** theo cơ chế ưu tiên tự động (`config.py` tự chọn **`yolo11s-pose.pt`** nếu có cục bộ, tự lùi về **`yolo11n-pose.pt`** nếu không có; hoặc dùng đường dẫn chỉ định qua `--yolo-weights`), khởi tạo `MultiPersonFallTracker` và `TelegramAlertService`.
+5. Gọi **`_pre_warmup_models()`** chạy trước một lượt nháp nhẹ trên YOLO (`predict`, không làm nhiễu trạng thái tracker) và `ImprovedBiLSTM` để biên dịch sẵn kernel/shader GPU/MPS trước khung hình đầu tiên, loại bỏ độ khựng ~1 giây lúc khởi chạy.
 
 ### Bước 2 — Đọc luồng hình ảnh ổn định (`stream_loader.py`)
 - Với **file video cục bộ** (`.mp4`) hoặc **Webcam (`0`)**: đọc tuần tự từng khung hình để không bỏ sót khung nào khi test file; riêng file video dùng đồng hồ thời gian theo FPS của video (`frames_processed / fps`) nên chạy nhanh hay chậm trên máy yếu đều giữ đúng bộ đếm giây động học!
 - Với **camera mạng RTSP/RTMP/HTTP**: bật `OPENCV_FFMPEG_CAPTURE_OPTIONS = "rtsp_transport;tcp|stimeout;5000000"`, chạy luồng nền `RTSPFrameGrabber` liên tục lấy **khung hình mới nhất** (chống trễ buffer OpenCV), tự động kết nối lại tối đa `30` lần (mỗi `2,0s`) khi mất mạng, và che mật khẩu thành `rtsp://***@host/...` trong mọi log và giao diện.
 
-### Bước 3 — Trích khớp xương & Theo dõi đa người (`main.py`)
-- Mỗi khung hình đi qua `self.pose_model.track(source=frame, persist=True, tracker="bytetrack.yaml", conf=0.25, iou=0.50, imgsz=640)`.
+### Bước 3 — Trích khớp xương & Theo dõi đa người (`main.py` + `bytetrack_fall.yaml`)
+- Mỗi khung hình đi qua `self.pose_model.track(source=frame, persist=True, tracker=bytetrack_fall.yaml, conf=0.15, iou=0.50, imgsz=640)` (có thể tùy chỉnh nhanh qua các cờ CLI `--yolo-weights`, `--imgsz`, `--det-conf`, `--tracker`, `--warmup-steps`).
+- **Tối ưu `det_conf = 0.15` & `bytetrack_fall.yaml`:** Hạ ngưỡng phát hiện đầu vào xuống `0,15` giúp mở khóa tầng khôi phục điểm thấp giai đoạn 2 của ByteTrack khi người đang ngã nằm ngang hoặc bị mờ; đồng thời cấu hình riêng `bytetrack_fall.yaml` (`track_high_thresh = 0.18`, `track_low_thresh = 0.08`, `new_track_thresh = 0.18`, `track_buffer = 45`, `match_thresh = 0.8`) giữ track bền hơn cho người ở xa, góc cao hoặc bị che khuất thoáng qua mà không hạ thấp các chốt lọc Anti-ADL.
 - Thu về đồng thời cho $M$ người trong khung hình: `track_ids` `(M,)`, `bboxes_xyxy` `(M, 4)` và `keypoints` `(M, 17, 3)`.
 
-### Bước 4 — Nối lại ID nhảy & Lọc khung che khuất nặng (`anti_adl.py` + `features.py`)
-- **Nối lại ID ByteTrack (`_try_relink_switched_track`):** Khi một người đang đứng đổ ngã nhanh sang nằm ngang, khung bao thay đổi hình dạng đột ngột khiến IoU tụt và ByteTrack hay cấp ID mới. Trong cửa sổ `1,0 giây`, hệ thống tìm track cũ vừa mất có sự tương đồng về tỷ lệ kích thước (`scale_ratio`), độ chồng phủ (`containment`), tính liên tục tư thế (không cho track đang nằm ngang biến tức thời thành người đứng thẳng) và khoảng cách trung vị của các khớp lõi (`[0, 5, 6, 11, 12, 15, 16]`) để **kế thừa lại lịch sử 30 khung hình** mà không "cướp nhầm ID" khi hai người đi cắt ngang nhau.
+### Bước 4 — Nối lại ID nhảy, Bảo vệ người đứng cạnh & Phục hồi ngã mờ chuyển động (`anti_adl.py` + `features.py`)
+- **Nối lại ID ByteTrack 2 nhánh (`_try_relink_switched_track`):**
+  - **Bảo vệ chống cướp ID người đứng cạnh (Bystander Guard):** Nếu một track cũ đang trong trạng thái khởi phát ngã (`last_prob >= 0,4581` có chiều cao chuẩn), đang `VERIFYING`, hoặc đã `FALL DETECTED`, hệ thống **cấm tuyệt đối** gán nhầm cho một người đứng thẳng (`new_aspect < 0,60`) đi ngang qua gần đó (`scale_ratio < 0,75` hoặc `center_dist > 0,25`, hoặc mới mất `< 0,50s`).
+  - **Nhánh A — Nối ID tức thời (`id_switch_relink_seconds = 1,0 giây`):** Khi người đang đứng đổ ngã sang ngang làm IoU tụt và ByteTrack cấp ID mới, hệ thống so khớp tỷ lệ kích thước (`scale_ratio`), độ chồng phủ (`containment`), và khoảng cách trung vị của các khớp neo (`[0, 5, 6, 11, 12, 15, 16]`) để **kế thừa liền mạch lịch sử 30 khung hình**.
+  - **Nhánh B — Phục hồi ngã mờ chuyển động (`blur_fall_relink_seconds = 3,5 giây`):** Khi một người vừa có dấu hiệu khởi phát ngã (`had_fall_onset`) rồi mất dấu do mờ chuyển động (motion blur) hoặc che khuất thoáng qua, sau đó xuất hiện lại ở tư thế nằm ngang/sụp chiều cao (`new_h <= 0,65 × old_ref_scale`, `new_aspect >= 0,85`) tại vùng sàn bên dưới, hệ thống nối lại đúng ID cũ và chuyển sang `VERIFYING` (vẫn phải qua đủ chốt nằm ngang 3/6 bước mới xác nhận ngã).
 - **Lọc khung nhiễu (`extract_frame_sample`):** Một khung hình chỉ hợp lệ khi có tối thiểu **`4` khớp hợp lệ** (`conf >= 0,20`, `x > 0`, `y > 0`) và độ tin cậy trung bình trên các khớp hợp lệ **`mean_conf_valid >= 0,20`**.
   - *Điểm tinh tế quan trọng:* Hệ thống đánh giá độ tin cậy trên `mean_conf_valid` thay vì trung bình toàn bộ 17 khớp — nhờ đó người **ngã nửa thân** hoặc **chân bị khuất sau bàn/ngoài mép webcam** (chỉ thấy 6–8 khớp thân trên rõ nét) **vẫn được giữ lại và phát hiện bình thường**, không bị loại oan là `OCCLUDED`!
 
 ### Bước 5 — Cửa sổ trượt từng người & Suy luận BiLSTM theo Batch (`anti_adl.py` + `features.py` + `model.py`)
 - Mỗi người có một đối tượng `PersonTrackState` độc lập chứa hàng đợi `deque(maxlen=30)`.
 - Cứ mỗi `frame_stride = 2` khung hợp lệ (nhịp lấy mẫu ~15 bước/giây ở 30 FPS), thêm 1 mẫu `FramePoseSample` vào hàng đợi và cập nhật chiều cao đứng tham chiếu (`ref_standing_h_px`) bằng trung bình trượt EMA khi người đang đứng thẳng toàn thân.
-- Đủ tối thiểu `min_warmup_steps = 15` bước (nếu chưa đủ 30 thì đệm trái bằng khung đầu để không tạo vận tốc nhảy ảo), hệ thống gom tất cả những người cần suy luận ở khung hình đó thành **1 mảng batch `(B, 30, 52)` duy nhất**:
+- Đủ tối thiểu **`min_warmup_steps = 8`** bước (`~0,5 giây` ở 30 FPS; HUD hiển thị `WARMUP x/8`; nếu chưa đủ 30 thì đệm trái bằng khung đầu để không tạo vận tốc nhảy ảo), hệ thống gom tất cả những người cần suy luận ở khung hình đó thành **1 mảng batch `(B, 30, 52)` duy nhất**:
   1. `build_features(raw_batch)` → `(B, 30, 108)` *(đã kiểm chứng khớp bit-for-bit với notebook: `max_abs_diff = 0.00e+00`)*.
   2. `standardize_features(feat_batch, mean, std)` → `(x - mean) / std` dùng đúng `mean`, `std` từ `fall_bilstm_v2.pt`.
   3. `classifier.predict_standardized_batch(std_batch)` → chạy 1 lần forward qua `ImprovedBiLSTM` + `sigmoid`, trả về xác suất `p ∈ [0, 1]` cho từng người.
@@ -449,12 +454,16 @@ BiLSTM rất nhạy (như đã thấy trên SAFER OOD, Event Recall 100% nhưng 
    - Khi đã xác nhận ngã (`FALL DETECTED`): giữ cảnh báo tối thiểu `4,0s`, chỉ tự reset về `NORMAL` ("Recovered") khi người đứng thẳng lại liên tục `8` bước (`recovery_upright_steps = 8`).
 
 ### Bước 7 — Hiển thị HUD trực quan & Gửi cảnh báo Telegram bất đồng bộ (`visualizer.py` + `telegram_alert.py`)
-1. `render_frame_overlay` vẽ khung xương COCO-17, khung bao đổi màu theo 6 trạng thái (`Xanh lá = NORMAL`, `Cam = VERIFYING`, `Vàng xanh = ADL FILTERED`, `Đỏ = FALL DETECTED`, `Xám = WARMUP/OCCLUDED`), thanh đo xác suất có vạch trắng đánh dấu ngưỡng `0,4581`, banner đỏ `ALERT: FALL CONFIRMED` góc trên phải, và bảng HUD mờ góc trên trái (FPS, số người, thiết bị, nguồn camera, ngưỡng, trạng thái Telegram).
+1. `render_frame_overlay` vẽ khung xương COCO-17, khung bao đổi màu theo **6 trạng thái** (`Xanh lá = NORMAL`, `Cam = VERIFYING`, `Vàng xanh = ADL FILTERED`, `Đỏ = FALL DETECTED`, `Xám nhạt = WARMUP x/8`, `Xám đậm = OCCLUDED`), thanh đo xác suất có vạch trắng đánh dấu ngưỡng `0,4581`, nhãn trạng thái tự **kẹp sát mép phải khung hình** (`lbl_x1 = max(0, min(x1, w_img - tw - 10))`) để không bao giờ bị cắt chữ khi người đứng/ngã gần biên phải, banner đỏ `ALERT: FALL CONFIRMED` góc trên phải, và bảng HUD mờ góc trên trái (FPS, số người, thiết bị, nguồn camera, ngưỡng, trạng thái Telegram).
 2. **Quan trọng:** Hệ thống vẽ overlay xong rồi mới gọi `alerter.trigger_alert(annotated_frame=annotated, ...)` để ảnh gửi về điện thoại người thân có sẵn khung đỏ, khớp xương, ID và xác suất rõ ràng.
 3. Trong `TelegramAlertService`:
    - Kiểm tra **cooldown 60 giây riêng cho từng `person_id`** bằng `time.monotonic()` bên trong `threading.Lock` (tự dọn các ID hết hạn để tránh rò rỉ bộ nhớ khi chạy 24/7).
    - Mã hóa ảnh JPEG ngay trên luồng chính (`< 1 ms`), lưu bản sao cục bộ vào thư mục `alerts/`, rồi đẩy `AlertPayload` bất biến vào `queue.Queue(maxsize=32)` cho luồng nền **`TelegramAlertWorker`** gửi `HTTP POST` tới `https://api.telegram.org/bot<TOKEN>/sendPhoto`.
    - Nếu mã hóa JPEG lỗi hoặc hàng đợi đầy (`queue.Full`), tự động **hoàn tác (rollback) cooldown** để không đánh mất cơ hội báo động thật; mọi lỗi HTTP/mạng đều được che token (`_redact_token`) trước khi ghi log. Nếu chưa cấu hình `.env`, dịch vụ chạy chế độ `DRY-RUN` an toàn (không gọi HTTP, vẫn lưu ảnh vào `alerts/`).
+
+## 3.3. Kết quả kiểm chứng trên Video thực tế
+- **Video gia đình đa người (`test2.mp4`):** Hệ thống (mặc định `yolo11s-pose.pt` + `bytetrack_fall.yaml`) xác nhận chính xác **1 ca té ngã thật** của `Person #1` tại **`~11,87s`** với độ tin cậy **`conf = 0,995`**, **0 báo động giả** trên bé trai đứng cạnh, đạt tốc độ xử lý **`~42 FPS` trên Apple Silicon (`mps`)**.
+- **Video cầu thang góc trần (`test3.mp4` — Giới hạn OOD đã ghi nhận):** Tình huống trẻ nhỏ ngồi xe tập đi tròn lăn xuống cầu thang dưới góc CCTV nhìn thẳng từ trần xuống (*top-down*). Vì tư thế đỉnh đầu kết hợp xe tập đi nằm hoàn toàn ngoài phân bố 3 bộ dữ liệu huấn luyện (SAFER / Kaggle / OCCU), dù tăng độ phân giải tracking (`--imgsz 1280 --det-conf 0.12`) giúp bám track ổn định hơn, xác suất BiLSTM thô vẫn thấp (`< 0,20`). Nhóm ghi nhận trung thực đây là **giới hạn ngoài miền (OOD limitation)** và đưa vào mục tiêu mở rộng góc quay/Domain Generalization ở giai đoạn Tuần 10–14.
 
 ---
 ---
@@ -465,27 +474,28 @@ BiLSTM rất nhạy (như đã thấy trên SAFER OOD, Event Recall 100% nhưng 
 
 ```text
 Fall_Detection_Carbon/
-├── main.py                                  # Điểm khởi chạy CLI & vòng lặp suy luận chính
-├── config.py                                # Cấu hình tập trung (dataclass), nạp .env & ngưỡng Anti-ADL
+├── main.py                                  # Điểm khởi chạy CLI, pre-warmup mô hình & vòng lặp suy luận chính
+├── config.py                                # Cấu hình tập trung (dataclass), nạp .env, chọn yolo11s/n & ngưỡng Anti-ADL
 ├── model.py                                 # Kiến trúc ImprovedBiLSTM & trình nạp fall_bilstm_v2.pt
 ├── features.py                              # Chuẩn hóa 52 chiều, đặc trưng 108 chiều & động học cửa sổ
-├── anti_adl.py                              # Quản lý đa người, nối ID ByteTrack & bộ lọc Anti-ADL 3 tầng
+├── anti_adl.py                              # Quản lý đa người (warmup=8), nối ID, bystander guard, blur-fall recovery (3,5s) & Anti-ADL 3 tầng
 ├── stream_loader.py                         # Đọc Webcam / RTSP (tự kết nối lại) / Video MP4
 ├── telegram_alert.py                        # Dịch vụ gửi ảnh cảnh báo Telegram đa luồng & cooldown 60s
-├── visualizer.py                            # Vẽ khung xương, bbox, thanh xác suất & HUD OpenCV
+├── visualizer.py                            # Vẽ khung xương, bbox, thanh xác suất, kẹp nhãn mép phải & HUD OpenCV
+├── bytetrack_fall.yaml                      # Cấu hình ByteTrack tinh chỉnh riêng (new_track_thresh=0.18, track_buffer=45)
 ├── fall_bilstm_v2.pt                        # Checkpoint mô hình ImprovedBiLSTM v2 đã train (1,74 MB)
-├── yolo11n-pose.pt                          # Trọng số YOLOv11n-Pose trích 17 khớp xương (6,26 MB)
+├── yolo11n-pose.pt                          # Trọng số YOLOv11n-Pose mặc định dự phòng theo repo (6,26 MB); tự ưu tiên yolo11s-pose.pt (20,37 MB, gitignored) nếu có cục bộ
 ├── fall_detection_v2_train_clean.ipynb      # Notebook huấn luyện & đánh giá sạch trên Colab GPU T4
 ├── requirements.txt                         # Danh sách thư viện Python cần cài đặt
 ├── .env                                     # Biến môi trường chứa Token/Chat ID Telegram thật (gitignored)
 ├── .env.example                             # File mẫu khai báo biến môi trường Telegram
-├── .gitignore                               # Quy tắc loại trừ file bí mật, cache, ảnh cảnh báo khỏi Git
+├── .gitignore                               # Quy tắc loại trừ file bí mật, cache, ảnh cảnh báo & trọng số YOLO lớn khỏi Git
 ├── README.md                                # Tài liệu giới thiệu & hướng dẫn cài đặt, sử dụng trên GitHub
 ├── alerts/                                  # Thư mục tự động lưu ảnh chụp các ca té ngã đã xác nhận
 │   └── .gitkeep                             # Giữ thư mục rỗng trong Git
 ├── docs/                                    # Thư mục tài liệu thuyết trình & giải thích kỹ thuật
 │   └── KICH_BAN_THUYET_TRINH_VA_GIAI_THICH_IPYNB.md
-└── tests/                                   # Bộ kiểm thử tự động (119 test pytest + 5 bước verify)
+└── tests/                                   # Bộ kiểm thử tự động ({{TEST_COUNT}} test pytest + 5 bước verify)
     ├── conftest.py
     ├── test_inference_pipeline.py
     ├── test_anti_adl_edge_cases.py
@@ -503,14 +513,14 @@ Fall_Detection_Carbon/
 
 | File | Nhiệm vụ cốt lõi | Các lớp / hàm chính bên trong |
 | :--- | :--- | :--- |
-| **`main.py`** | **Nhạc trưởng điều phối toàn hệ thống & giao diện dòng lệnh (CLI).** Kết nối toàn bộ các module, chạy vòng lặp đọc frame → YOLO Pose → Tracker/BiLSTM/Anti-ADL → Visualizer → Telegram → ghi video đầu ra `.mp4` (nếu bật `--save-output`). | `FallDetectionEngine` (`__init__`, `_extract_tracked_poses`, `run`), `parse_args`, `setup_logging`, `main`. Hỗ trợ đầy đủ cờ `--source`, `--checkpoint`, `--yolo-weights`, `--device`, `--threshold`, `--telegram-token`, `--telegram-chat-id`, `--no-telegram`, `--no-display`, `--save-output`. |
-| **`config.py`** | **Trung tâm quản lý cấu hình & nạp biến môi trường `.env`.** Tập trung toàn bộ đường dẫn mô hình, thông số YOLO/ByteTrack, BiLSTM, toàn bộ ngưỡng vật lý của Anti-ADL, cấu hình Telegram và hiển thị vào một chỗ duy nhất để dễ tinh chỉnh. | `_load_dotenv`, `PoseTrackingConfig`, `BiLSTMConfig`, `AntiADLConfig`, `TelegramConfig`, `DisplayConfig`, `SystemConfig` (kèm property `source_label` tự động ẩn mật khẩu URL camera). |
+| **`main.py`** | **Nhạc trưởng điều phối toàn hệ thống & giao diện dòng lệnh (CLI).** Kết nối toàn bộ các module, pre-warmup mô hình trước frame 1, chạy vòng lặp đọc frame → YOLO Pose → Tracker/BiLSTM/Anti-ADL → Visualizer → Telegram → ghi video đầu ra `.mp4` (nếu bật `--save-output`). | `FallDetectionEngine` (`__init__`, `_pre_warmup_models`, `_extract_tracked_poses`, `run`), `parse_args`, `setup_logging`, `main`. Hỗ trợ đầy đủ cờ `--source`, `--checkpoint`, `--yolo-weights`, `--imgsz`, `--det-conf`, `--tracker`, `--warmup-steps`, `--device`, `--threshold`, `--telegram-token`, `--telegram-chat-id`, `--no-telegram`, `--no-display`, `--save-output`. |
+| **`config.py`** | **Trung tâm quản lý cấu hình & nạp biến môi trường `.env`.** Tự ưu tiên `yolo11s-pose.pt` (lùi về `yolo11n-pose.pt`), trỏ mặc định `bytetrack_fall.yaml`, đặt `det_conf = 0,15`, `min_warmup_steps = 8`, `blur_fall_relink_seconds = 3,5s`, và tập trung toàn bộ ngưỡng Anti-ADL, Telegram, hiển thị vào một chỗ duy nhất. | `_load_dotenv`, `PoseTrackingConfig`, `BiLSTMConfig`, `AntiADLConfig`, `TelegramConfig`, `DisplayConfig`, `SystemConfig` (kèm property `source_label` tự động ẩn mật khẩu URL camera). |
 | **`model.py`** | **Định nghĩa kiến trúc mạng `ImprovedBiLSTM` & bộ nạp checkpoint `fall_bilstm_v2.pt`.** Đảm bảo kiến trúc lúc chạy thật giống hệt notebook huấn luyện, kiểm tra `feature_schema`, tự chọn GPU/MPS/CPU và thực thi suy luận theo batch. | `EXPECTED_FEATURE_SCHEMA`, `resolve_device`, `ImprovedBiLSTM`, `CheckpointMetadata`, `FallBiLSTMClassifier` (`predict_standardized_batch`). |
 | **`features.py`** | **Xây dựng đặc trưng 108 chiều khớp bit-for-bit với Colab & tính toán động học cho Anti-ADL.** Là cầu nối toán học giữa tọa độ pixel của YOLO và vector đầu vào của BiLSTM + bộ lọc vật lý. | `normalize_frame` (52 chiều), `build_features` (108 chiều), `standardize_features`, `FramePoseSample`, `extract_frame_sample` (lọc nhiễu + góc thân/đầu-vai/đường vai/chân), `WindowKinematics`, `compute_window_kinematics` (vận tốc lõi, tốc độ xoay thân, tốc độ đổi tỷ lệ khung, kiểm tra nằm sẵn, tốc độ hông). |
-| **`anti_adl.py`** | **Bộ não quản lý đa người, nối ID & bộ lọc chống báo động giả 3 tầng.** Duy trì cửa sổ trượt độc lập cho từng người, gom batch suy luận BiLSTM và điều khiển máy trạng thái xác nhận ngã / phục hồi. | `PersonStatus` (6 trạng thái), `FallConfirmationEvent`, `PersonRenderInfo`, `PersonTrackState` (`build_raw_window`), `MultiPersonFallTracker` (`_update_standing_reference`, `_is_horizontal_posture`, `_is_upright_posture`, `_has_rapid_fall_kinematics`, `_update_track_decision`, `_try_relink_switched_track`, `process_detections`). |
+| **`anti_adl.py`** | **Bộ não quản lý đa người, nối ID & bộ lọc chống báo động giả 3 tầng.** Duy trì cửa sổ trượt độc lập cho từng người (warmup 8 bước), gom batch suy luận BiLSTM, chống cướp ID người đứng cạnh, phục hồi ngã mờ chuyển động (`3,5s`) và điều khiển máy trạng thái xác nhận ngã / phục hồi. | `PersonStatus` (6 trạng thái), `FallConfirmationEvent`, `PersonRenderInfo`, `PersonTrackState` (`build_raw_window`), `MultiPersonFallTracker` (`_update_standing_reference`, `_is_horizontal_posture`, `_is_upright_posture`, `_has_rapid_fall_kinematics`, `_update_track_decision`, `_try_relink_switched_track`, `process_detections`). |
 | **`stream_loader.py`** | **Bộ đọc luồng video hợp nhất, chống trễ và tự phục hồi kết nối.** Chuẩn hóa mọi đầu vào (Webcam, RTSP/RTMP/HTTP, file video cục bộ) thành chung 1 giao diện `.read()` an toàn đa luồng. | `redact_url_credentials`, `normalize_video_source`, `VideoStreamReader` (context manager `with`, luồng nền `_rtsp_reader_loop` tự reconnect, khóa `_cap_lock` tránh xung đột C++ khi đóng luồng). |
 | **`telegram_alert.py`** | **Dịch vụ gửi cảnh báo ảnh Telegram bất đồng bộ & chống spam.** Đảm bảo gửi ảnh chụp nhanh kèm chú thích Markdown chi tiết mà không làm khựng vòng lặp video, giữ chặt cooldown 60 giây cho từng ID người. | `AlertPayload`, `TelegramAlertService` (`trigger_alert`, `cooldown_remaining`, `_prune_expired_cooldowns_locked`, `_rollback_cooldown`, `_redact_token`, `_sanitize_md_code`, `_send_telegram_photo`, `_worker_loop`, `close`). |
-| **`visualizer.py`** | **Lớp hiển thị đồ họa thời gian thực trên OpenCV.** Biến dữ liệu thô của tracker thành khung hình trực quan dễ quan sát cho người vận hành và cho ảnh chụp gửi Telegram. | `COCO_SKELETON_EDGES`, `STATUS_COLORS`, `draw_person_skeleton`, `render_frame_overlay` (vẽ xương, bbox đổi màu, thanh xác suất + vạch ngưỡng, nhãn trạng thái, banner đỏ báo ngã và bảng HUD). |
+| **`visualizer.py`** | **Lớp hiển thị đồ họa thời gian thực trên OpenCV.** Biến dữ liệu thô của tracker thành khung hình trực quan dễ quan sát cho người vận hành và cho ảnh chụp gửi Telegram, đồng thời kẹp nhãn sát biên phải chống cắt chữ. | `COCO_SKELETON_EDGES`, `STATUS_COLORS`, `draw_person_skeleton`, `render_frame_overlay` (vẽ xương, bbox đổi màu, thanh xác suất + vạch ngưỡng, nhãn trạng thái kẹp mép phải, banner đỏ báo ngã và bảng HUD). |
 
 ---
 
@@ -518,14 +528,15 @@ Fall_Detection_Carbon/
 
 | File | Nhiệm vụ cụ thể |
 | :--- | :--- |
+| **`bytetrack_fall.yaml`** | File cấu hình ByteTrack tinh chỉnh riêng cho bài toán té ngã (`track_high_thresh = 0.18`, `track_low_thresh = 0.08`, `new_track_thresh = 0.18`, `track_buffer = 45`, `match_thresh = 0.8`) giúp bám track tốt hơn với đối tượng nhỏ, che khuất hoặc ngã đột ngột. |
 | **`fall_bilstm_v2.pt`** | File checkpoint mô hình `ImprovedBiLSTM` (`1,74 MB`) xuất ra từ Cell 15 của notebook. Chứa trọng số 30 tensor (`432.034` tham số) cùng toàn bộ metadata (`mean`, `std`, `threshold=0,4581`, `seq_len=30`, `frame_stride=2`, `feature_schema`, `cfg`, `test_metrics`). |
-| **`yolo11n-pose.pt`** | Trọng số mô hình **Ultralytics YOLOv11n-Pose** (`6,26 MB`) chạy cực nhẹ để phát hiện người và dự đoán tọa độ 17 khớp xương COCO ở thời gian thực. |
+| **`yolo11n-pose.pt`** *(+ tùy chọn `yolo11s-pose.pt`)* | `yolo11n-pose.pt` (`6,26 MB`) được track sẵn trong Git làm trọng số dự phòng siêu nhẹ. Nếu máy cục bộ có **`yolo11s-pose.pt`** (`20,37 MB`, gitignored), `config.py` tự động ưu tiên dùng bản `s` để trích 17 khớp xương sắc nét hơn mà vẫn đạt `~42 FPS` trên Apple MPS. |
 | **`fall_detection_v2_train_clean.ipynb`** | Notebook huấn luyện và đánh giá bản sạch (16 cell) dùng để tái lập 100% quy trình huấn luyện trên Google Colab GPU T4 từ 3 bộ dữ liệu và xuất ra `fall_bilstm_v2.pt`. |
 | **`requirements.txt`** | Khai báo 5 thư viện lõi cần để chạy hệ thống: `torch>=2.1.0`, `ultralytics>=8.3.0`, `opencv-python>=4.8.0`, `numpy>=1.24.0`, `requests>=2.31.0`. |
 | **`.env`** | Lưu thông tin nhạy cảm thật trên máy cục bộ (`TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`). File này được `.gitignore` chặn tuyệt đối để không bao giờ đẩy lên GitHub. |
 | **`.env.example`** | File mẫu công khai hướng dẫn người dùng mới tạo file `.env` và điền Token từ `@BotFather`, Chat ID từ `@userinfobot`. |
-| **`.gitignore`** | Chặn đưa lên Git các file bí mật (`.env`), bộ nhớ đệm Python (`__pycache__/`, `.pytest_cache/`), môi trường ảo (`.venv/`), rác hệ điều hành (`.DS_Store`), ảnh chụp cảnh báo (`alerts/*` trừ `.gitkeep`) và video xuất (`.mp4`, `.avi`, `.mov`). |
-| **`README.md`** | Trang tài liệu tổng quan chuyên nghiệp của kho lưu trữ GitHub: giới thiệu kiến trúc, bảng kết quả huấn luyện, cấu trúc thư mục, hướng dẫn cài đặt nhanh, câu lệnh CLI và cách chạy kiểm thử. |
+| **`.gitignore`** | Chặn đưa lên Git các file bí mật (`.env`), bộ nhớ đệm Python (`__pycache__/`, `.pytest_cache/`), môi trường ảo (`.venv/`), rác hệ điều hành (`.DS_Store`), ảnh chụp cảnh báo (`alerts/*` trừ `.gitkeep`), video xuất (`.mp4`, `.avi`, `.mov`) và các trọng số YOLO Pose bản lớn (`yolo11s/m/l/x-pose.pt`, giữ lại `yolo11n-pose.pt`). |
+| **`README.md`** | Trang tài liệu tổng quan chuyên nghiệp của kho lưu trữ GitHub: giới thiệu kiến trúc, bảng kết quả huấn luyện & kiểm chứng video thực tế, cấu trúc thư mục, hướng dẫn cài đặt nhanh, câu lệnh CLI và cách chạy kiểm thử. |
 
 ---
 
@@ -539,7 +550,7 @@ Fall_Detection_Carbon/
 - **Nhiệm vụ:** Lưu trữ tài liệu thuyết trình, báo cáo và hướng dẫn giải thích kỹ thuật phục vụ bảo vệ đồ án.
 - **File bên trong:** `KICH_BAN_THUYET_TRINH_VA_GIAI_THICH_IPYNB.md` (chính là tài liệu này).
 
-### 3. Thư mục `tests/` — Bộ kiểm thử chất lượng tự động (**119 test `pytest`** + **5 bước `verify_pipeline.py`**)
+### 3. Thư mục `tests/` — Bộ kiểm thử chất lượng tự động (**{{TEST_COUNT}} test `pytest`** + **5 bước `verify_pipeline.py`**)
 Thư mục này đảm bảo mọi thay đổi trong thuật toán đều không làm hỏng khả năng bắt ngã thật hay tạo ra báo động giả mới:
 
 | File trong `tests/` | Nhiệm vụ kiểm thử cụ thể |
@@ -548,9 +559,9 @@ Thư mục này đảm bảo mọi thay đổi trong thuật toán đều không
 | **`test_inference_pipeline.py`** *(251 dòng)* | Kiểm thử luồng suy luận end-to-end trên cả chuỗi keypoint lẫn video pixel thực tế: ngã thật vs không ngã, cô lập độc lập nhiều người cùng khung hình và kiểm tra cơ chế nối lại ID khi ByteTrack đổi ID giữa cú ngã. |
 | **`test_anti_adl_edge_cases.py`** *(248 dòng)* | Kiểm thử các tình huống sinh hoạt dễ gây báo giả kinh điển: ngồi xuống ghế nhanh, cúi nhanh nhặt đồ dưới sàn, ngồi xổm sâu, nằm xuống chậm có kiểm soát (cả keypoint & video thật), che khuất nặng (`conf < 0,20`) và nhiễu giật khớp 1 frame. |
 | **`test_partial_body_and_occlusion.py`** *(1.110 dòng)* | Kiểm thử chuyên sâu **ngã nửa thân & che khuất** trên cả mô hình thật `fall_bilstm_v2.pt` và `StubBiLSTMClassifier(0.95)`: (1) Phải bắt được ngã khi mất chân/gối ngoài khung hình, chân khuất sau bàn/giường, ngã từ xe lăn, hoặc chỉ còn 6–8 khớp thân trên; (2) Không được báo giả khi ngồi trước webcam cúi gần màn hình, vươn tay, ngả ghế hay gật đầu nhanh. |
-| **`test_adversarial_adl_and_runtime.py`** *(1.140 dòng)* | Kiểm thử các bẫy ADL khó (quỳ một gối buộc dây giày, ngồi bệt sàn, trở mình khi đang nằm trên giường, ngả ghế 45°–50°, nhảy tại chỗ, cúi gập gối 60° + lưng 75°), va chạm 2 người cắt ngang đường đi, dọn rác track mất dấu, giá trị số bất thường (`+inf`), lỗi RTSP/URL/IPv6 và lỗi vẽ `visualizer.py`. |
+| **`test_adversarial_adl_and_runtime.py`** *(1.329 dòng)* | Kiểm thử các bẫy ADL khó (quỳ một gối buộc dây giày, ngồi bệt sàn, trở mình khi đang nằm trên giường, ngả ghế 45°–50°, nhảy tại chỗ, cúi gập gối 60° + lưng 75°), bảo vệ chống cướp ID người đứng cạnh, phục hồi ngã mờ chuyển động (`3,5s`), va chạm 2 người cắt ngang đường đi, dọn rác track mất dấu, giá trị số bất thường (`+inf`), lỗi RTSP/URL/IPv6 và kẹp nhãn mép phải `visualizer.py`. |
 | **`test_telegram_alert.py`** *(287 dòng)* | Mock HTTP API của Telegram (`requests.post`) để kiểm tra: gửi ảnh trên luồng nền, đúng định dạng JPEG & caption Markdown, cooldown 60 giây nghiêm ngặt & độc lập theo từng `person_id`, chế độ tắt/dry-run không gọi mạng, xử lý lỗi HTTP 4xx/5xx/timeout, đầy hàng đợi (`queue.Full`) và an toàn đa luồng. |
-| **`verify_pipeline.py`** *(416 dòng)* | Kịch bản xác minh độc lập 5 bước (`python3 tests/verify_pipeline.py`): (1) Kiểm tra tái dựng `fall_bilstm_v2.pt`, (2) Chứng minh `normalize_frame` & `build_features` khớp **bit-for-bit (`max_abs_diff = 0.0`)** với notebook Colab, (3) Kiểm tra đa người + Anti-ADL, (4) Kiểm tra Telegram + cooldown 60s, (5) Chạy trọn gói `FallDetectionEngine` với `yolo11n-pose.pt`. |
+| **`verify_pipeline.py`** *(416 dòng)* | Kịch bản xác minh độc lập 5 bước (`python3 tests/verify_pipeline.py`): (1) Kiểm tra tái dựng `fall_bilstm_v2.pt`, (2) Chứng minh `normalize_frame` & `build_features` khớp **bit-for-bit (`max_abs_diff = 0.0`)** với notebook Colab, (3) Kiểm tra đa người + Anti-ADL, (4) Kiểm tra Telegram + cooldown 60s, (5) Chạy trọn gói `FallDetectionEngine` trên video pixel thật với YOLOv11-Pose mặc định. |
 
 ---
 ---
@@ -584,3 +595,7 @@ Thư mục này đảm bảo mọi thay đổi trong thuật toán đều không
 9. **Hệ thống xử lý thế nào khi người bị che chân (chỉ thấy nửa thân trên trên webcam) hoặc gửi Telegram có làm giật video không?**
    > - Về **nửa thân/che chân:** `extract_frame_sample` lọc nhiễu dựa trên `mean_conf_valid` (trung bình trên các khớp nhìn thấy) kết hợp `valid_count >= 4`, nên không loại nhầm người bị mất khớp chân; đồng thời `anti_adl.py` có nhánh riêng cho trường hợp thiếu chân hoặc thiếu hông để vừa bắt được ngã nửa thân vừa chặn các động tác ngồi cúi/gật đầu trước webcam.
    > - Về **tốc độ khi gửi Telegram:** Ảnh được nén JPEG mất dưới 1 ms trên luồng chính rồi đẩy vào `Queue` cho luồng nền `TelegramAlertWorker` thực hiện gọi mạng HTTP `sendPhoto`, kèm cooldown 60 giây riêng cho từng người — nên quá trình gửi cảnh báo **không bao giờ làm tụt FPS hay đứng khung hình video**.
+
+10. **Trên video thực tế có gặp trường hợp mất dấu do mờ chuyển động (motion blur) hoặc tình huống ngoài miền (OOD) nào chưa bắt được không?**
+    > - **Xử lý mờ chuyển động & người đứng cạnh (`test2.mp4`):** Nhờ nâng cấp ưu tiên `yolo11s-pose.pt` (fallback `yolo11n-pose.pt`), cấu hình `bytetrack_fall.yaml` (`new_track_thresh = 0,18`, `track_buffer = 45`, `det_conf = 0,15`), bảo vệ chống cướp ID người đứng cạnh và cơ chế **phục hồi ngã mờ chuyển động (`blur_fall_relink_seconds = 3,5s`)**, hệ thống bắt chính xác cú ngã của `Person #1` tại `~11,87s` (`conf = 0,995`), `0` báo giả trên người đứng cạnh ở `~42 FPS` trên Apple MPS.
+    > - **Giới hạn OOD ghi nhận trung thực (`test3.mp4`):** Với tình huống trẻ nhỏ ngồi xe tập đi tròn lăn xuống cầu thang dưới góc CCTV nhìn thẳng từ trần xuống (*top-down*), hình học khớp bị ép đỉnh đầu và che bởi khung xe nằm ngoài phân bố 3 bộ dữ liệu huấn luyện (SAFER/Kaggle/OCCU). Dù có thể cải thiện bám track bằng `--imgsz 1280 --det-conf 0.12`, xác suất BiLSTM vẫn thấp (`< 0,20`) — đây là lý do nhóm đưa Domain Generalization và tăng cường góc quay vào trọng tâm Tuần 10–14 thay vì chỉnh ngưỡng thủ công cho riêng 1 clip.

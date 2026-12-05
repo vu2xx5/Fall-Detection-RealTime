@@ -10,7 +10,9 @@ and local video files.
 from __future__ import annotations
 
 import logging
+import math
 import os
+import re
 import threading
 from typing import Union
 from urllib.parse import urlsplit, urlunsplit
@@ -20,39 +22,130 @@ import numpy as np
 
 logger = logging.getLogger(__name__)
 
-_NETWORK_SCHEMES: tuple[str, ...] = ("rtsp", "rtsps", "http", "https", "rtmp")
+_NETWORK_SCHEMES: tuple[str, ...] = ("rtsp", "rtsps", "http", "https", "rtmp", "rtmps")
+_SENSITIVE_QUERY_KEYS: frozenset[str] = frozenset(
+    {
+        "password",
+        "passwd",
+        "pwd",
+        "pass",
+        "token",
+        "access_token",
+        "auth",
+        "apikey",
+        "api_key",
+        "key",
+        "secret",
+        "sig",
+        "signature",
+    }
+)
+_HOST_PORT_RE = re.compile(r"^(?:\[[0-9a-fA-F:]+\]|[^:\[\]/\?#]+)(?::\d+)?$")
+_AFTER_AT_HOST_RE = re.compile(r"^(?:\[[0-9a-fA-F:]+\]|[A-Za-z0-9._-]+)(?::\d+)?(?=$|[/?#])")
+
+
+def _redact_query_secrets(query: str) -> str:
+    """Mask sensitive query parameter values without re-encoding unrelated params."""
+    if not query:
+        return query
+    parts: list[str] = []
+    for item in query.split("&"):
+        if "=" in item:
+            raw_k, _ = item.split("=", 1)
+            if raw_k.strip().lower() in _SENSITIVE_QUERY_KEYS:
+                parts.append(f"{raw_k}=***")
+                continue
+        parts.append(item)
+    return "&".join(parts)
+
+
+def _is_valid_frame(frame: object) -> bool:
+    """Return True only for non-empty 2D/3D numpy image frames."""
+    return (
+        isinstance(frame, np.ndarray)
+        and frame.size > 0
+        and frame.ndim >= 2
+        and frame.shape[0] > 0
+        and frame.shape[1] > 0
+    )
+
+
+def _safe_positive_int(raw_val: object, default: int) -> int:
+    """Convert OpenCV capture property to positive int, falling back safely on NaN/Inf/<=0."""
+    try:
+        val = float(raw_val)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(val) or val < 1.0:
+        return default
+    return int(round(val))
 
 
 def redact_url_credentials(source: Union[int, str]) -> Union[int, str]:
-    """Redact embedded user:password credentials from network stream URLs."""
+    """Redact embedded user:password credentials and sensitive query params from network URLs."""
     if isinstance(source, int):
         return source
     src_str = str(source).strip()
     if "://" not in src_str:
         return src_str
-    try:
-        parts = urlsplit(src_str)
-    except ValueError:
-        scheme, rest = src_str.split("://", 1)
-        if scheme.lower() not in _NETWORK_SCHEMES:
-            return src_str
-        auth_end = len(rest)
-        for sep in ("/", "?", "#"):
-            idx = rest.find(sep)
-            if idx != -1:
-                auth_end = min(auth_end, idx)
-        authority = rest[:auth_end]
-        if "@" not in authority:
-            return src_str
-        host_part = authority.rsplit("@", 1)[1]
-        return f"{scheme}://***@{host_part}{rest[auth_end:]}"
 
-    if parts.scheme.lower() in _NETWORK_SCHEMES and "@" in parts.netloc:
-        _, host_part = parts.netloc.rsplit("@", 1)
-        return urlunsplit(
-            (parts.scheme, f"***@{host_part}", parts.path, parts.query, parts.fragment)
+    scheme, rest = src_str.split("://", 1)
+    if scheme.lower() not in _NETWORK_SCHEMES:
+        return src_str
+
+    # Locate authority boundary before path/query/fragment
+    auth_end = len(rest)
+    for sep in ("/", "?", "#"):
+        idx = rest.find(sep)
+        if idx != -1:
+            auth_end = min(auth_end, idx)
+    authority = rest[:auth_end]
+    tail = rest[auth_end:]
+
+    # Handle embedded userinfo, including unencoded '?', '#', or '/' inside passwords
+    redacted_rest = rest
+    if "@" in authority:
+        # Check whether an unencoded '?'/'#'/'/' after an '@' inside password caused a later '@host'
+        has_later_host_at = False
+        if tail and "@" in tail and not _HOST_PORT_RE.match(authority.rsplit("@", 1)[1]):
+            for m in re.finditer("@", rest):
+                if m.start() >= auth_end and _AFTER_AT_HOST_RE.match(rest[m.end() :]):
+                    redacted_rest = f"***@{rest[m.end() :]}"
+                    has_later_host_at = True
+                    break
+        if not has_later_host_at:
+            host_part = authority.rsplit("@", 1)[1]
+            redacted_rest = f"***@{host_part}{tail}"
+    elif "@" in rest:
+        # Authority has no '@', but could be `user:pass` truncated by unencoded '/', '?', or '#'
+        path_before_q = tail.split("?", 1)[0].split("#", 1)[0]
+        looks_like_userinfo = ":" in authority and (
+            not _HOST_PORT_RE.match(authority) or "@" in path_before_q
         )
-    return src_str
+        if looks_like_userinfo:
+            for m in re.finditer("@", rest):
+                if _AFTER_AT_HOST_RE.match(rest[m.end() :]):
+                    redacted_rest = f"***@{rest[m.end() :]}"
+                    break
+
+    candidate = f"{scheme}://{redacted_rest}"
+
+    # Redact sensitive query-string secrets while preserving URL structure
+    try:
+        parts = urlsplit(candidate)
+    except ValueError:
+        if "?" not in candidate:
+            return candidate
+        before_q, after_q = candidate.split("?", 1)
+        if "#" in after_q:
+            q_part, frag = after_q.split("#", 1)
+            return f"{before_q}?{_redact_query_secrets(q_part)}#{frag}"
+        return f"{before_q}?{_redact_query_secrets(after_q)}"
+
+    new_query = _redact_query_secrets(parts.query)
+    if new_query != parts.query:
+        return urlunsplit((parts.scheme, parts.netloc, parts.path, new_query, parts.fragment))
+    return candidate
 
 
 def normalize_video_source(source: Union[int, str]) -> tuple[Union[int, str], bool]:
@@ -98,8 +191,18 @@ class VideoStreamReader:
 
         self._safe_source = redact_url_credentials(self.parsed_source)
         self.is_network_stream = isinstance(self.parsed_source, str) and self.is_live
-        self.reconnect_delay = reconnect_delay_seconds
-        self.max_reconnect_attempts = max_reconnect_attempts
+        try:
+            delay_val = float(reconnect_delay_seconds)
+        except (TypeError, ValueError):
+            delay_val = 2.0
+        self.reconnect_delay = (
+            delay_val if (math.isfinite(delay_val) and delay_val >= 0.0) else 2.0
+        )
+        try:
+            attempts_val = int(max_reconnect_attempts)
+        except (TypeError, ValueError):
+            attempts_val = 30
+        self.max_reconnect_attempts = max(0, attempts_val)
 
         if self.is_network_stream:
             os.environ.setdefault(
@@ -115,10 +218,26 @@ class VideoStreamReader:
                 self._cap = None
             raise RuntimeError(f"Unable to open video source: {self._safe_source!r}")
 
-        fps = float(self._cap.get(cv2.CAP_PROP_FPS) or 0.0)
-        self.fps: float = fps if 1.0 <= fps <= 240.0 else 30.0
-        self.width: int = int(self._cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 640)
-        self.height: int = int(self._cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 480)
+        try:
+            try:
+                raw_fps = float(self._cap.get(cv2.CAP_PROP_FPS) or 0.0)
+            except (TypeError, ValueError):
+                raw_fps = 0.0
+            self.fps: float = (
+                raw_fps if (math.isfinite(raw_fps) and 1.0 <= raw_fps <= 240.0) else 30.0
+            )
+            self.width: int = _safe_positive_int(
+                self._cap.get(cv2.CAP_PROP_FRAME_WIDTH), 640
+            )
+            self.height: int = _safe_positive_int(
+                self._cap.get(cv2.CAP_PROP_FRAME_HEIGHT), 480
+            )
+        except Exception:
+            try:
+                self._cap.release()
+            finally:
+                self._cap = None
+            raise
 
         # Background latest-frame grabber only for network RTSP/HTTP streams
         self._lock = threading.Lock()
@@ -152,11 +271,20 @@ class VideoStreamReader:
                     cap = self._cap
 
                 if cap is not None and cap.isOpened():
-                    ok, frame = cap.read()
+                    try:
+                        ok, frame = cap.read()
+                    except Exception as exc:
+                        logger.warning(
+                            "RTSP stream %r read raised %s: %s",
+                            self._safe_source,
+                            type(exc).__name__,
+                            exc,
+                        )
+                        ok, frame = False, None
                 else:
                     ok, frame = False, None
 
-                if ok and frame is not None:
+                if ok and _is_valid_frame(frame):
                     failures = 0
                     with self._cond:
                         self._latest_frame = frame
@@ -186,14 +314,27 @@ class VideoStreamReader:
                     old_cap = self._cap
                     self._cap = None
                 if old_cap is not None:
-                    old_cap.release()
+                    try:
+                        old_cap.release()
+                    except Exception:
+                        pass
 
                 if self._stopped.wait(self.reconnect_delay):
                     break
 
-                new_cap = self._open_capture()
+                try:
+                    new_cap = self._open_capture()
+                except Exception as exc:
+                    logger.warning(
+                        "RTSP stream %r reopen raised %s: %s",
+                        self._safe_source,
+                        type(exc).__name__,
+                        exc,
+                    )
+                    new_cap = None
                 if self._stopped.is_set():
-                    new_cap.release()
+                    if new_cap is not None:
+                        new_cap.release()
                     break
                 with self._cap_lock:
                     self._cap = new_cap
@@ -202,7 +343,10 @@ class VideoStreamReader:
                 cap = self._cap
                 self._cap = None
             if cap is not None:
-                cap.release()
+                try:
+                    cap.release()
+                except Exception:
+                    pass
             with self._cond:
                 self._stream_ended = True
                 self._cond.notify_all()
@@ -210,14 +354,99 @@ class VideoStreamReader:
     def read(self) -> tuple[bool, np.ndarray | None]:
         """Read next video frame (sequential for files/webcam, latest-frame for RTSP)."""
         if not self.is_network_stream:
-            with self._cap_lock:
-                cap = self._cap
-                if cap is None or self._stopped.is_set():
-                    return False, None
-                ok, frame = cap.read()
-            if not ok or frame is None:
+            if not self.is_live:
+                # Local video file: decode sequentially, skipping isolated corrupt 0-size frames
+                corrupt_streak = 0
+                while not self._stopped.is_set():
+                    with self._cap_lock:
+                        cap = self._cap
+                        if cap is None or self._stopped.is_set():
+                            return False, None
+                        try:
+                            ok, frame = cap.read()
+                        except Exception:
+                            return False, None
+                    if not ok or frame is None:
+                        return False, None
+                    if _is_valid_frame(frame):
+                        return True, frame
+                    corrupt_streak += 1
+                    if corrupt_streak >= 32:
+                        logger.warning(
+                            "Local video %r returned %d consecutive invalid frames; stopping.",
+                            self._safe_source,
+                            corrupt_streak,
+                        )
+                        return False, None
                 return False, None
-            return True, frame
+
+            # Live local webcam: survive transient dropped frames and reopen on sustained stalls
+            failures = 0
+            max_retries = max(1, self.max_reconnect_attempts)
+            while not self._stopped.is_set():
+                with self._cap_lock:
+                    cap = self._cap
+                    if cap is None or self._stopped.is_set():
+                        return False, None
+                    try:
+                        ok, frame = cap.read()
+                    except Exception as exc:
+                        logger.warning(
+                            "Webcam %r read raised %s: %s",
+                            self._safe_source,
+                            type(exc).__name__,
+                            exc,
+                        )
+                        ok, frame = False, None
+
+                if ok and _is_valid_frame(frame):
+                    return True, frame
+
+                if self._stopped.is_set():
+                    return False, None
+
+                failures += 1
+                if failures > max_retries:
+                    logger.error(
+                        "Webcam %r exceeded max consecutive drop retries (%d).",
+                        self._safe_source,
+                        max_retries,
+                    )
+                    return False, None
+
+                if failures < 3:
+                    # Brief retry on existing handle for single-frame USB/AVFoundation glitches
+                    if self._stopped.wait(min(self.reconnect_delay, 0.05)):
+                        return False, None
+                    continue
+
+                logger.warning(
+                    "Webcam %r stalled (attempt %d/%d); reopening...",
+                    self._safe_source,
+                    failures,
+                    max_retries,
+                )
+                with self._cap_lock:
+                    old_cap = self._cap
+                    self._cap = None
+                if old_cap is not None:
+                    try:
+                        old_cap.release()
+                    except Exception:
+                        pass
+                if self._stopped.wait(self.reconnect_delay):
+                    return False, None
+                try:
+                    new_cap = self._open_capture()
+                except Exception:
+                    new_cap = None
+                if self._stopped.is_set():
+                    if new_cap is not None:
+                        new_cap.release()
+                    return False, None
+                with self._cap_lock:
+                    self._cap = new_cap
+            return False, None
 
         # Wait for a fresh frame from the RTSP background grabber without prematurely
         # terminating while active reconnect attempts are still in progress.

@@ -1,0 +1,12 @@
+# Tuned ByteTrack configuration for Real-Time Fall Detection
+# Lowers track initiation threshold (0.18 vs default 0.25) and extends buffer (45 frames)
+# to improve tracking of small, occluded, top-down, and fallen subjects without lowering
+# the BiLSTM / Anti-ADL false-positive safeguards.
+
+tracker_type: bytetrack
+track_high_thresh: 0.18
+track_low_thresh: 0.15
+new_track_thresh: 0.18
+track_buffer: 45
+match_thresh: 0.8
+fuse_score: True

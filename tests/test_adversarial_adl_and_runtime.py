@@ -1138,3 +1138,192 @@ def test_visualizer_out_of_bounds_bboxes_tiny_frame_and_bad_keypoints() -> None:
     blank = np.zeros((100, 100, 3), dtype=np.uint8)
     draw_person_skeleton(blank, np.ones((10, 3), dtype=np.float32) * 50.0)
     assert int(blank.sum()) == 0
+
+
+# ===========================================================================
+# 6. PACKAGE 1 & PACKAGE 2 UPGRADES (WARMUP, CLI, BYSTANDER GUARD & BLUR RECOVERY)
+# ===========================================================================
+
+
+def test_main_parse_args_pose_and_warmup_overrides() -> None:
+    """Verify new --imgsz, --det-conf, and --warmup-steps CLI flags and validation."""
+    cfg = parse_args(
+        [
+            "--source", "0",
+            "--imgsz", "960",
+            "--det-conf", "0.18",
+            "--warmup-steps", "6",
+        ]
+    )
+    assert cfg.pose.imgsz == 960
+    assert cfg.pose.det_conf == pytest.approx(0.18)
+    assert cfg.bilstm.min_warmup_steps == 6
+
+    for bad_argv in (["--imgsz", "32"], ["--det-conf", "1.2"], ["--warmup-steps", "1"]):
+        with pytest.raises(SystemExit):
+            parse_args(bad_argv)
+
+
+def test_warmup_completes_at_default_8_steps_with_accurate_label(
+    classifier: FallBiLSTMClassifier,
+    system_config: SystemConfig,
+) -> None:
+    """Default min_warmup_steps=8 finishes warmup in 8 strided steps and labels x/8."""
+    assert system_config.bilstm.min_warmup_steps == 8
+    tr = _make_tracker(classifier, system_config, use_stub=True, stub_prob=0.05)
+    kpts = make_pose(tilt_deg=0.0, cx=320.0, ankle_y=420.0)
+    bbox = bbox_from_kpts(kpts)
+
+    warmup_notes: list[str] = []
+    first_normal_frame: int | None = None
+    for f_idx in range(1, 25):
+        t = f_idx / 30.0
+        ui, _ = tr.process_detections(
+            track_ids=np.array([1], dtype=np.int64),
+            bboxes_xyxy=bbox[None, :],
+            keypoints_batch=kpts[None, :, :],
+            now_mono=t,
+            now_wall=1700000000.0 + t,
+        )
+        if ui[0].status == PersonStatus.WARMUP:
+            warmup_notes.append(ui[0].detail_note)
+        elif first_normal_frame is None:
+            first_normal_frame = f_idx
+
+    assert warmup_notes[0] == "1/8"
+    assert warmup_notes[-1] == "7/8"
+    # With stride=2, 8th strided step arrives on frame 15 ((8 - 1) * 2 + 1 = 15)
+    assert first_normal_frame == 15
+
+
+def test_relink_blocks_upright_bystander_from_stealing_active_falling_track(
+    classifier: FallBiLSTMClassifier,
+    system_config: SystemConfig,
+) -> None:
+    """
+    Person A (ID=1, tall) begins falling (BiLSTM prob=0.92) and vanishes into motion blur.
+    0.50s later, a shorter upright bystander walks nearby with tracker ID=30.
+    The bystander MUST NOT steal Person A's canonical ID #1.
+    """
+    tr = _make_tracker(classifier, system_config, use_stub=True, stub_prob=0.92)
+    t = 0.0
+    for f_idx in range(1, 24):
+        t = f_idx / 30.0
+        drop_y = 260.0 + max(0.0, (f_idx - 16) * 14.0)
+        kpts_a = make_pose(tilt_deg=0.0, body_height=320.0, cx=776.0, ankle_y=drop_y + 160.0)
+        tr.process_detections(
+            track_ids=np.array([1], dtype=np.int64),
+            bboxes_xyxy=bbox_from_kpts(kpts_a)[None, :],
+            keypoints_batch=kpts_a[None, :, :],
+            now_mono=t,
+            now_wall=1700000000.0 + t,
+        )
+
+    # 0.50s later, shorter upright bystander (height=200px) walks nearby as raw ID=30
+    t += 0.50
+    kpts_b = make_pose(tilt_deg=0.0, body_height=200.0, cx=726.0, ankle_y=412.0)
+    ui_b, _ = tr.process_detections(
+        track_ids=np.array([30], dtype=np.int64),
+        bboxes_xyxy=bbox_from_kpts(kpts_b)[None, :],
+        keypoints_batch=kpts_b[None, :, :],
+        now_mono=t,
+        now_wall=1700000000.0 + t,
+    )
+    assert ui_b[0].person_id == 30, (
+        f"BYSTANDER STEAL BUG: Upright bystander stole active falling Person #1 (got P#{ui_b[0].person_id})"
+    )
+
+
+def test_blur_fall_recovery_relinks_collapsed_floor_reappearance_and_confirms(
+    classifier: FallBiLSTMClassifier,
+    system_config: SystemConfig,
+) -> None:
+    """
+    Person A (ID=1, tall elevated) begins dropping with high BiLSTM fall prob (0.93),
+    vanishes for 2.2s due to motion blur/curling, and reappears collapsed horizontally on
+    the floor below with a new tracker ID=41. The tracker MUST relink to canonical ID #1,
+    enter post-impact verification, and confirm FALL_CONFIRMED after 3 horizontal steps.
+    """
+    phase = {"on_floor": False}
+
+    tr = _make_tracker(
+        classifier,
+        system_config,
+        use_stub=True,
+        stub_prob=lambda _step: 0.02 if phase["on_floor"] else 0.93,
+    )
+    t = 0.0
+    # Warm up upright standing at elevated height (e.g., on ball/bed), then start dropping
+    for f_idx in range(1, 24):
+        t = f_idx / 30.0
+        drop_px = max(0.0, (f_idx - 16) * 14.0)
+        kpts_a = make_pose(tilt_deg=4.0, body_height=320.0, cx=776.0, ankle_y=400.0 + drop_px)
+        tr.process_detections(
+            track_ids=np.array([1], dtype=np.int64),
+            bboxes_xyxy=bbox_from_kpts(kpts_a)[None, :],
+            keypoints_batch=kpts_a[None, :, :],
+            now_mono=t,
+            now_wall=1700000000.0 + t,
+        )
+
+    # Heavy motion blur gap (2.2s), then Person A reappears horizontal on the floor below as raw ID=41
+    phase["on_floor"] = True
+    t += 2.20
+    events_all = []
+    seen_pids = set()
+    for step in range(10):
+        t += 1.0 / 30.0
+        kpts_floor = make_pose(tilt_deg=86.0, body_height=180.0, cx=840.0, ankle_y=520.0)
+        ui, evts = tr.process_detections(
+            track_ids=np.array([41], dtype=np.int64),
+            bboxes_xyxy=bbox_from_kpts(kpts_floor)[None, :],
+            keypoints_batch=kpts_floor[None, :, :],
+            now_mono=t,
+            now_wall=1700000000.0 + t,
+        )
+        seen_pids.add(ui[0].person_id)
+        events_all.extend(evts)
+
+    assert seen_pids == {1}, f"Expected blur-fall recovery to preserve canonical ID #1, got {seen_pids}"
+    assert len(events_all) == 1, f"Expected 1 confirmed fall after 3 horizontal floor steps, got {len(events_all)}"
+    assert events_all[0].person_id == 1
+    assert events_all[0].confidence == pytest.approx(0.93)
+
+
+def test_blur_fall_recovery_does_not_fire_after_calm_exit(
+    classifier: FallBiLSTMClassifier,
+    system_config: SystemConfig,
+) -> None:
+    """
+    If Person A stood calmly (low BiLSTM prob=0.04) and walked off-screen, a different
+    person appearing horizontally 2.0s later MUST NOT trigger blur-fall recovery.
+    """
+    tr = _make_tracker(classifier, system_config, use_stub=True, stub_prob=0.04)
+    t = 0.0
+    for f_idx in range(1, 24):
+        t = f_idx / 30.0
+        kpts_a = make_pose(tilt_deg=0.0, body_height=320.0, cx=776.0, ankle_y=400.0)
+        tr.process_detections(
+            track_ids=np.array([1], dtype=np.int64),
+            bboxes_xyxy=bbox_from_kpts(kpts_a)[None, :],
+            keypoints_batch=kpts_a[None, :, :],
+            now_mono=t,
+            now_wall=1700000000.0 + t,
+        )
+
+    t += 2.0
+    events_all = []
+    for _ in range(12):
+        t += 1.0 / 30.0
+        kpts_floor = make_pose(tilt_deg=86.0, body_height=180.0, cx=840.0, ankle_y=520.0)
+        ui, evts = tr.process_detections(
+            track_ids=np.array([50], dtype=np.int64),
+            bboxes_xyxy=bbox_from_kpts(kpts_floor)[None, :],
+            keypoints_batch=kpts_floor[None, :, :],
+            now_mono=t,
+            now_wall=1700000000.0 + t,
+        )
+        events_all.extend(evts)
+        assert ui[0].person_id == 50
+
+    assert len(events_all) == 0

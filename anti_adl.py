@@ -56,6 +56,8 @@ class PersonRenderInfo:
     status: PersonStatus
     probability: float
     detail_note: str = ""
+    attn_weights: np.ndarray | None = None       # Optional (T,) temporal attention for --explain-hud
+    joint_importance: np.ndarray | None = None   # Optional (17,) normalized joint saliency [0, 1]
 
 
 @dataclass
@@ -71,16 +73,25 @@ class PersonTrackState:
     seen_frames: int = 0
     valid_frames: int = 0
     last_seen_time: float = 0.0
+    last_sample_time: float = -1e9
+    prev_valid_mono: float | None = None
+    sample_dt_accum: float = 0.0
     last_bbox_xyxy: np.ndarray | None = None
 
-    # Upright reference height (in pixels) updated via EMA while standing upright
+    # Upright reference heights (in pixels) updated via EMA while standing full-body
+    # (`ref_standing_h_px`) or upright with legs occluded/seated (`ref_upper_h_px`)
     ref_standing_h_px: float | None = None
+    ref_upper_h_px: float | None = None
 
     # Model probability & kinematic tracking
     last_prob: float = 0.0
     peak_event_prob: float = 0.0
     last_kinematics: WindowKinematics | None = None
     last_impulse_time: float = -1e9
+    calm_upright_streak: int = 0
+    calm_horizontal_streak: int = 0
+    post_impulse_horiz_streak: int = 0
+    had_calm_sleeper_overlap: bool = False
 
     # Multi-stage confirmation state
     consecutive_pos_windows: int = 0
@@ -95,6 +106,8 @@ class PersonTrackState:
 
     status: PersonStatus = PersonStatus.WARMUP
     detail_note: str = ""
+    last_attn_weights: np.ndarray | None = None
+    last_joint_importance: np.ndarray | None = None
 
     def __post_init__(self) -> None:
         self.samples = deque(maxlen=self.seq_len)
@@ -126,11 +139,13 @@ class MultiPersonFallTracker:
         pose_cfg: PoseTrackingConfig,
         bilstm_cfg: BiLSTMConfig,
         anti_adl_cfg: AntiADLConfig,
+        collect_explanations: bool = False,
     ) -> None:
         self.classifier = classifier
         self.pose_cfg = pose_cfg
         self.bilstm_cfg = bilstm_cfg
         self.anti_adl_cfg = anti_adl_cfg
+        self.collect_explanations = bool(collect_explanations)
 
         self.seq_len = classifier.meta.seq_len
         self.frame_stride = classifier.meta.frame_stride
@@ -138,23 +153,183 @@ class MultiPersonFallTracker:
         self.min_warmup = min(max(2, bilstm_cfg.min_warmup_steps), self.seq_len)
 
         self.tracks: dict[int, PersonTrackState] = {}
+        # Monotonic canonical ID tracking so GC'd IDs are never reused across distinct people
+        self._max_canonical_id: int = 0
+        self._evicted_canonical_pids: dict[int, float] = {}
+        # Live-stream buffer catch-up burst clock guard
+        self._last_raw_mono: float | None = None
+        self._eff_mono: float = 0.0
+        self._frame_dt_hist: list[float] = []
+        self._nominal_frame_dt: float | None = None
+        # Established calm-sleeper footprints: pid -> (cx, cy, scale, kpts_px, valid_mask, last_t, displaced)
+        self._calm_sleeper_zones: dict[
+            int, tuple[float, float, float, np.ndarray, np.ndarray, float, bool]
+        ] = {}
+
+    def _normalize_monotonic_clock(self, now_mono: float) -> float:
+        """
+        Guard kinematic timestamps against live-stream decoder catch-up bursts where
+        buffered frames drain at >= 2x nominal stream rate (compressing `dt` and inflating
+        slow-ADL velocities), while staying bit-identical on constant-FPS and slow-FPS streams.
+        """
+        if self._last_raw_mono is None:
+            self._last_raw_mono = now_mono
+            self._eff_mono = now_mono
+            return self._eff_mono
+
+        dt_raw = now_mono - self._last_raw_mono
+        if dt_raw < 0.0:
+            self._last_raw_mono = now_mono
+            self._eff_mono = now_mono
+            self._frame_dt_hist.clear()
+            self._nominal_frame_dt = None
+            return self._eff_mono
+        if dt_raw == 0.0:
+            return self._eff_mono
+
+        if self._nominal_frame_dt is None:
+            if 0.002 <= dt_raw <= 0.25:
+                self._frame_dt_hist.append(dt_raw)
+                if len(self._frame_dt_hist) >= 15:
+                    med = float(np.median(self._frame_dt_hist))
+                    std = float(np.std(self._frame_dt_hist))
+                    if med > 0.0 and (std / med) < 0.15:
+                        self._nominal_frame_dt = med
+            dt_eff = dt_raw
+        else:
+            if dt_raw < 0.75 * self._nominal_frame_dt:
+                # Compressed burst frame arriving faster than established camera cadence
+                dt_eff = self._nominal_frame_dt
+            else:
+                dt_eff = dt_raw
+                if 0.75 * self._nominal_frame_dt <= dt_raw <= 1.35 * self._nominal_frame_dt:
+                    self._nominal_frame_dt = 0.95 * self._nominal_frame_dt + 0.05 * dt_raw
+
+        self._eff_mono += dt_eff
+        self._last_raw_mono = now_mono
+        return self._eff_mono
+
+    def _allocate_canonical_pid(self, raw_pid: int) -> int:
+        """Assign a unique canonical person ID that never reuses an active or recently evicted ID."""
+        used_canonical_ids = {tr.person_id for tr in self.tracks.values()}
+        if (
+            raw_pid not in used_canonical_ids
+            and raw_pid not in self._evicted_canonical_pids
+        ):
+            canonical_pid = raw_pid
+        else:
+            canonical_pid = max(
+                self._max_canonical_id,
+                max(used_canonical_ids, default=0),
+            ) + 1
+        if canonical_pid > self._max_canonical_id:
+            self._max_canonical_id = canonical_pid
+        return canonical_pid
+
+    def _matches_displaced_calm_sleeper(
+        self,
+        person_id: int,
+        bbox: np.ndarray,
+        sample: FramePoseSample,
+        now_mono: float,
+    ) -> bool:
+        """Check if a newly horizontal detection sits on top of another track's calm sleeper zone."""
+        if not self._calm_sleeper_zones or sample.is_noisy_or_occluded:
+            return False
+        cx = 0.5 * float(bbox[0] + bbox[2])
+        cy = 0.5 * float(bbox[1] + bbox[3])
+        scale = max(float(bbox[2] - bbox[0]), float(bbox[3] - bbox[1]), 1.0)
+        anchor_idxs = np.array([0, 5, 6, 11, 12, 15, 16], dtype=np.int64)
+
+        for z_pid, (zcx, zcy, zscale, zkpts, zvalid, ztime, displaced) in self._calm_sleeper_zones.items():
+            if z_pid == person_id or not displaced:
+                continue
+            if (now_mono - ztime) > 1.5:
+                continue
+            ref_s = max(scale, zscale, 1.0)
+            cdist = float(np.hypot(cx - zcx, cy - zcy)) / ref_s
+            if cdist > 0.35:
+                continue
+            both = sample.valid_mask & zvalid
+            anc = both[anchor_idxs]
+            if int(anc.sum()) >= 2:
+                idx_u = anchor_idxs[anc]
+                mdist = float(
+                    np.median(
+                        np.linalg.norm(sample.kpts_px[idx_u, :2] - zkpts[idx_u, :2], axis=-1)
+                        / ref_s
+                    )
+                )
+                if mdist <= 0.35:
+                    return True
+            elif cdist <= 0.25:
+                return True
+        return False
 
     def _update_standing_reference(
         self, track: PersonTrackState, sample: FramePoseSample
     ) -> None:
-        """Update standing reference pixel height via EMA when clearly standing full-body upright."""
-        if (
+        """
+        Update standing reference pixel height via EMA when clearly standing full-body upright
+        (excluding seated postures via vertical thigh & leg_dy checks), plus an upper/seated
+        reference height for legs-occluded or seated-start fall recovery.
+        """
+        standing_legs = (
             sample.leg_ok
+            and sample.leg_angle < 0.40
+            and sample.leg_dy_ratio >= 0.42
+            and (
+                not sample.thigh_ok
+                or (sample.thigh_angle < 0.50 and sample.thigh_dy_ratio >= 0.15)
+            )
+        )
+        if (
+            standing_legs
             and sample.torso_ok
             and sample.aspect < 0.65
-            and sample.torso_angle < 0.40
+            and sample.torso_angle < 0.25
             and sample.torso_dy > 0.25
         ):
             if track.ref_standing_h_px is None:
                 track.ref_standing_h_px = sample.h_px
             else:
+                # Adapt faster when a person clearly walks to a different camera depth
+                # (straight vertical legs + >20% pixel height shift) so stale reference
+                # height from walking close to the camera does not trigger foreshortening.
+                rel_diff = abs(sample.h_px - track.ref_standing_h_px) / max(
+                    track.ref_standing_h_px, 1.0
+                )
+                alpha = (
+                    0.45
+                    if (
+                        rel_diff > 0.20
+                        and sample.leg_angle < 0.35
+                        and sample.leg_dy_scale_ratio >= 0.35
+                    )
+                    else 0.15
+                )
                 track.ref_standing_h_px = (
-                    0.90 * track.ref_standing_h_px + 0.10 * sample.h_px
+                    (1.0 - alpha) * track.ref_standing_h_px + alpha * sample.h_px
+                )
+
+        # Also maintain upright reference height when legs are occluded or seated upright
+        # (require non-foreshortened torso_dy > 0.32 & torso_angle < 0.25 so early axial
+        # fall frames never shrink ref_upper_h_px mid-collapse)
+        if (
+            sample.torso_ok
+            and sample.torso_angle < 0.25
+            and sample.torso_dy > 0.32
+            and sample.aspect < 1.15
+        ):
+            if track.ref_upper_h_px is None:
+                track.ref_upper_h_px = sample.h_px
+            else:
+                rel_u = abs(sample.h_px - track.ref_upper_h_px) / max(
+                    track.ref_upper_h_px, 1.0
+                )
+                alpha_u = 0.45 if rel_u > 0.25 else 0.15
+                track.ref_upper_h_px = (
+                    (1.0 - alpha_u) * track.ref_upper_h_px + alpha_u * sample.h_px
                 )
 
     def _is_horizontal_posture(
@@ -163,23 +338,60 @@ class MultiPersonFallTracker:
         """
         Evaluate whether the person's current body geometry corresponds to lying
         horizontally on the ground/floor while rejecting sitting, reclining, kneeling,
-        waist-bending, crouching, and upright webcam bust-shots.
+        waist-bending, crouching, planks, and upright webcam bust-shots.
         """
         cfg = self.anti_adl_cfg
         if sample.is_noisy_or_occluded:
             return False
 
-        # 0. Reject standing waist-bends, bent-knee lifting, and kneeling where legs stay upright.
-        #    Gate on body-length-normalized `leg_dy_scale_ratio >= 0.38` AND skip when strongly
-        #    foreshortened (`h_px / ref_standing_h_px <= 0.46`) so flat-on-floor tucked-knee falls
-        #    and 3D axial backward falls are never vetoed by a collapsed `h_px`.
+        # Reject straight-arm high-plank / push-up / burpee support (chest & hips held high off floor)
+        if sample.is_plank_arm_propped:
+            return False
+
+        # Collinear 3D axial fall along optical axis (eye-level, elevated CCTV 2.2-3.0m, or
+        # seated-start axial fall): body collapses into a wide, collinear foreshortened silhouette
+        # where torso, thigh, and shin stay aligned (`|ta - leg| <= 0.30`, `|th - sh| <= 0.30`) —
+        # geometrically impossible for standing waist-bends, kneeling, or seated desk slumps.
+        axial_ref_h = (
+            (track.ref_standing_h_px or track.ref_upper_h_px)
+            if sample.leg_ok
+            else None
+        )
+        if (
+            sample.leg_ok
+            and sample.torso_ok
+            and axial_ref_h is not None
+            and axial_ref_h > 20.0
+            and (sample.h_px / axial_ref_h) <= 0.60
+            and sample.aspect >= 0.90
+            and (
+                sample.torso_dy <= 0.30
+                or ((sample.h_px / axial_ref_h) <= 0.36 and sample.torso_dy <= 0.38)
+            )
+            and (sample.torso_dy * sample.h_px / axial_ref_h) <= 0.18
+            and abs(sample.torso_angle - sample.leg_angle) <= 0.30
+            and (
+                not (sample.thigh_ok and sample.shin_ok)
+                or abs(sample.thigh_angle - sample.shin_angle) <= 0.30
+            )
+        ):
+            return True
+
+        # 0. Reject standing waist-bends, bent-knee lifting, kneeling (vertical thighs), and
+        #    seated desk-slumps / deep standing yoga folds (vertical shins).
         is_strongly_foreshortened = (
-            track.ref_standing_h_px is not None
+            sample.leg_ok
+            and track.ref_standing_h_px is not None
             and track.ref_standing_h_px > 20.0
             and (sample.h_px / track.ref_standing_h_px) <= 0.46
         )
+        clearly_standing_legs = (
+            sample.leg_ok
+            and sample.leg_angle < 0.35
+            and sample.leg_dy_scale_ratio >= 0.62
+        )
         if (
-            not is_strongly_foreshortened
+            (not is_strongly_foreshortened or clearly_standing_legs)
             and sample.leg_ok
             and sample.leg_angle < cfg.upright_leg_block_rad
             and sample.leg_dy_ratio >= cfg.upright_leg_min_dy_ratio
@@ -187,77 +399,211 @@ class MultiPersonFallTracker:
         ):
             return False
 
-        # 0b. When hips are off-screen (`not torso_ok`, e.g. laptop webcam bust shot),
-        #     reject upright/nodding poses where shoulders stay level and head is NOT laterally
-        #     horizontal. Allow genuine side-view occluded-hip falls where head extends laterally
-        #     beyond the shoulder span (`0.82 <= head_sh_angle <= 2.35` & `head_sh_dx_ratio >= 0.45`).
-        if not sample.torso_ok and (sample.head_sh_ok or sample.sh_line_ok):
-            head_laterally_horizontal = (
-                sample.head_sh_ok
-                and cfg.horizontal_torso_angle_rad <= sample.head_sh_angle <= 2.35
-                and (not sample.sh_line_ok or sample.head_sh_dx_ratio >= 0.45)
+        # Vertical thighs (e.g. kneeling/praying/scrubbing floor where ankles tuck behind knees)
+        if (
+            sample.thigh_ok
+            and sample.thigh_angle < 0.55
+            and sample.thigh_dy_ratio >= 0.35
+            and sample.thigh_dy_scale_ratio >= 0.25
+        ):
+            return False
+
+        # Vertical shins (e.g. seated desk slump or standing deep yoga forward fold;
+        # thresholds >=0.48 / >=0.35 preserve wheelchair slumps where torso drops to 82 deg)
+        if (
+            sample.shin_ok
+            and sample.shin_angle < 0.55
+            and sample.shin_dy_ratio >= 0.48
+            and sample.shin_dy_scale_ratio >= 0.35
+        ):
+            return False
+
+        # 0b. When hips/shoulders do not form a valid torso (`not torso_ok`, e.g. laptop webcam
+        #     bust shot or limb-only occlusion behind furniture):
+        #     - Require upper-body orientation evidence (`head_sh_ok` or `sh_line_ok`); pure limb
+        #       keypoints (elbows/wrists on a desk) can never confirm a horizontal fall.
+        #     - Reject clearly upright head-above-shoulders poses (`head_sh_angle < 0.55`).
+        #     - Reject level-shoulder poses (`sh_line_angle < 0.55`) EXCEPT true chest-up forward
+        #       collapses where head plunges deeply below shoulder level (`head_below_sh_ratio >= 0.30`
+        #       and `aspect >= 1.90`, preserving webcam quick-nod FP guard).
+        if not sample.torso_ok:
+            if not (sample.head_sh_ok or sample.sh_line_ok):
+                if not (sample.leg_ok and sample.leg_angle >= 1.05):
+                    return False
+            else:
+                if sample.head_sh_ok and sample.head_sh_angle < 0.55:
+                    return False
+                # Chest-up sideways fall (both head-shoulder and shoulder-line strongly tilted)
+                if (
+                    sample.head_sh_ok
+                    and sample.sh_line_ok
+                    and cfg.horizontal_torso_angle_rad <= sample.head_sh_angle <= 2.35
+                    and sample.sh_line_angle >= 0.85
+                ):
+                    return True
+                # Chest-up forward collapse with head plunged deeply below shoulder line
+                if (
+                    sample.head_sh_ok
+                    and sample.sh_line_ok
+                    and sample.head_sh_angle >= 2.35
+                    and sample.head_below_sh_ratio >= 0.30
+                    and sample.aspect >= 1.90
+                ):
+                    return True
+                # Level shoulders cannot be a sideways horizontal posture (blocks head-on-hand
+                # and bottom-frame-edge walk-outs)
+                if sample.sh_line_ok and sample.sh_line_angle < 0.55:
+                    return False
+                head_laterally_horizontal = (
+                    sample.head_sh_ok
+                    and cfg.horizontal_torso_angle_rad <= sample.head_sh_angle <= 2.35
+                    and (not sample.sh_line_ok or sample.head_sh_dx_ratio >= 0.45)
+                )
+                sh_tilted = sample.sh_line_ok and sample.sh_line_angle >= 0.65
+                if not (head_laterally_horizontal or sh_tilted):
+                    return False
+
+        # 0c. Semi-reclined / crouched moderate torso tilt (47..65 deg with visible legs and
+        #     tall torso_dy > 0.25): reject elevated sofa/couch recline & deep shoe-tying crouch
+        #     unless the body is genuinely down on the floor (flat floor legs OR head collapsed
+        #     at/below shoulder level as in fetal curl).
+        if (
+            sample.torso_ok
+            and sample.leg_ok
+            and sample.torso_angle < 1.15
+            and sample.torso_dy > cfg.max_horizontal_torso_dy
+        ):
+            flat_floor_legs = (
+                sample.leg_angle >= 1.43
+                and sample.leg_dy_ratio <= 0.16
+                and (not sample.shin_ok or sample.shin_dy_ratio <= 0.16)
             )
-            sh_tilted = sample.sh_line_ok and sample.sh_line_angle >= 0.65
-            if (
-                sample.sh_line_ok
-                and sample.sh_line_angle < 0.45
-                and not head_laterally_horizontal
-            ):
-                return False
-            if not (head_laterally_horizontal or sh_tilted):
+            head_collapsed = sample.head_sh_ok and sample.head_sh_angle >= 1.35
+            if not (flat_floor_legs or head_collapsed):
                 return False
 
-        # 1. Lateral / diagonal horizontal body (bbox wider than tall + horizontal torso)
+        # 1. Lateral / diagonal horizontal body (bbox wider than tall + horizontal torso).
+        #    Require `torso_angle >= 0.40` on `torso_dy` branch so 0-deg upright Y-pose arm
+        #    stretches (where raised wrists expand h_px and shrink torso_dy) never pass!
         if sample.aspect >= cfg.horizontal_aspect_ratio:
             if (
                 not sample.torso_ok
                 or sample.torso_angle >= cfg.horizontal_torso_angle_rad
-                or sample.torso_dy <= cfg.max_horizontal_torso_dy
+                or (
+                    sample.torso_angle >= 0.40
+                    and sample.torso_dy <= cfg.max_horizontal_torso_dy
+                )
             ):
                 return True
 
         # 2. Strong horizontal torso tilt (blocks standing waist-bends via min aspect floor)
-        if (
-            sample.torso_ok
-            and sample.torso_angle >= cfg.strong_horizontal_torso_rad
-            and sample.aspect >= cfg.min_aspect_for_strong_torso
-        ):
-            return True
+        #    Also accept fully inverted top-down radial downward falls (head below hips with
+        #    non-upright legs) whose image-plane aspect can be < 0.78.
+        if sample.torso_ok and sample.torso_angle >= cfg.strong_horizontal_torso_rad:
+            if sample.aspect >= cfg.min_aspect_for_strong_torso:
+                return True
+            if (
+                sample.torso_angle >= 1.85
+                and sample.torso_dy <= -0.15
+                and (not sample.leg_ok or sample.leg_angle >= 1.0)
+            ):
+                return True
 
-        # 3. Foreshortened axial fall (fallen parallel to camera optical axis)
+        # 3. Foreshortened axial / curled-up floor fall (requires `leg_ok` so legs-cropped
+        #    people walking behind a counter are never compared against full-body standing height,
+        #    and never accepts a strictly vertical tall torso).
         if (
-            track.ref_standing_h_px is not None
+            sample.leg_ok
+            and track.ref_standing_h_px is not None
             and track.ref_standing_h_px > 20.0
             and (sample.h_px / track.ref_standing_h_px) <= cfg.foreshortened_height_ratio
             and sample.aspect >= 0.75
+            and not (sample.torso_ok and sample.torso_angle < 0.45 and sample.torso_dy > 0.35)
             and (
                 not sample.torso_ok
                 or sample.torso_dy <= cfg.max_horizontal_torso_dy
                 or sample.torso_angle >= cfg.horizontal_torso_angle_rad
+                or (
+                    (sample.h_px / track.ref_standing_h_px) <= 0.45
+                    and sample.aspect >= 0.90
+                    and (sample.torso_dy * sample.h_px / track.ref_standing_h_px) <= 0.22
+                )
             )
         ):
             return True
 
         return False
 
-    def _is_upright_posture(self, sample: FramePoseSample) -> bool:
-        """Check whether the person is clearly upright (standing or seated upright, full or half-body)."""
+    def _is_upright_posture(
+        self, sample: FramePoseSample, track: PersonTrackState | None = None
+    ) -> bool:
+        """
+        Check whether the person is clearly upright (standing, seated upright with armrests/walker,
+        hunched elderly standing <=40 deg, or chest-up webcam upright) without mislabeling a
+        foreshortened mid-axial fall as upright.
+        """
         if sample.is_noisy_or_occluded:
             return False
+
+        # Foreshortened mid-axial fall guard (prevents self-anti-hijack during axial ID switches
+        # and prevents clearing last_impulse_time while lying foreshortened on floor)
+        upright_ref_h = (
+            (track.ref_standing_h_px or track.ref_upper_h_px)
+            if track is not None
+            else None
+        )
+        if (
+            upright_ref_h is not None
+            and upright_ref_h > 20.0
+            and sample.leg_ok
+            and sample.torso_ok
+            and (sample.h_px / upright_ref_h) <= 0.70
+            and sample.torso_dy <= 0.30
+            and sample.aspect >= 0.70
+        ):
+            return False
+
+        # 1. Standard upright (narrow aspect, upright torso)
         if sample.aspect < 0.80 and (
             not sample.torso_ok
             or (sample.torso_angle < 0.55 and sample.torso_dy > 0.22)
         ):
-            return True
-        # Half-body / legs-cropped upright posture (missing legs inflate bbox aspect up to ~1.5)
+            if sample.torso_ok or not sample.head_sh_ok or sample.head_sh_angle < 0.55:
+                return True
+
+        # 2. Wide-armed standing / seated upright / legs-cropped upper-body upright
+        #    (outstretched arms on armrests/walker or cropped legs inflate aspect up to ~1.5)
         if (
-            not sample.leg_ok
-            and sample.torso_ok
-            and sample.torso_angle < 0.45
-            and sample.torso_dy > 0.35
+            sample.torso_ok
+            and sample.torso_angle < 0.55
+            and sample.torso_dy > 0.22
             and sample.aspect < 1.50
+            and (not sample.leg_ok or sample.leg_angle < 0.65)
         ):
             return True
+
+        # 3. Mildly stooped / kyphotic elderly standing upright (<= 40 deg on vertical legs)
+        if (
+            sample.torso_ok
+            and sample.torso_angle < 0.70
+            and sample.torso_dy > 0.22
+            and sample.aspect < 0.85
+            and sample.leg_ok
+            and sample.leg_angle < 0.45
+            and sample.leg_dy_ratio >= 0.42
+        ):
+            return True
+
+        # 4. Chest-up webcam upright (`not torso_ok`: head above level shoulders)
+        if (
+            not sample.torso_ok
+            and sample.head_sh_ok
+            and sample.head_sh_angle < 0.45
+            and (not sample.sh_line_ok or sample.sh_line_angle < 0.40)
+            and sample.aspect < 1.60
+        ):
+            return True
+
         return False
 
     def _has_rapid_fall_kinematics(
@@ -265,17 +611,37 @@ class MultiPersonFallTracker:
     ) -> bool:
         """
         Reject slow posture transitions (lying down slowly, gentle sitting/crouching),
-        horizontal bed roll-overs, stand-up transitions, and stationary-hip seated desk ducks
-        using recent-tail directional kinematics.
+        horizontal bed roll-overs, rigid camera bumps, stand-up transitions, and stationary-seat
+        desk slumps / office-chair reclines using recent-tail directional kinematics.
         """
         cfg = self.anti_adl_cfg
+        # Elevated horizontal plunge (e.g. rolling off the edge of a bed onto the floor):
+        # require BOTH rapid downward plunge of upper body & pelvis AND non-rigid body
+        # rotation/deformation so a rigid camera bump/PTZ tilt never triggers it.
+        non_rigid_tumble = (
+            kin.recent_abs_torso_angle_change >= 0.08
+            or kin.recent_abs_aspect_change >= 0.15
+        )
+        rapid_vertical_plunge = (
+            non_rigid_tumble
+            and kin.recent_downward_velocity >= 0.14
+            and kin.recent_hip_ok
+            and kin.recent_hip_downward_velocity >= 0.11
+        )
+        if rapid_vertical_plunge:
+            return True
+
         if not kin.had_non_horizontal_prior:
             return False
 
-        # Require actual pelvis/hip movement whenever hips are visible: pivoting the upper
-        # body on a stationary chair (reclining chair, desk duck, standing waist bend) has
-        # ~0 hip velocity, whereas every real fall accelerates/drops the pelvis.
-        if kin.recent_hip_ok and kin.recent_hip_velocity < cfg.min_hip_velocity:
+        # Require actual downward pelvis/hip acceleration whenever hips are visible:
+        # pivoting on a stationary seat, rolling backward horizontally on an office chair,
+        # scooting hips back on a desk slump, mat sit-ups, and upward stand-up lunges all
+        # have near-zero or negative downward hip velocity, whereas true falls drop the pelvis.
+        if kin.recent_hip_ok and (
+            kin.recent_hip_velocity < cfg.min_hip_velocity
+            or kin.recent_hip_downward_velocity < cfg.min_hip_downward_velocity
+        ):
             return False
 
         fast_core = kin.recent_core_velocity >= cfg.min_core_velocity
@@ -301,14 +667,77 @@ class MultiPersonFallTracker:
         track.last_kinematics = kin
 
         # Latch rapid kinematic transition timestamp (evaluated on recent tail only)
-        if self._has_rapid_fall_kinematics(kin, sample=sample):
+        has_rapid_kin = self._has_rapid_fall_kinematics(kin, sample=sample)
+        if has_rapid_kin:
             track.last_impulse_time = now_mono
+            track.calm_upright_streak = 0
 
         recent_rapid_impulse = (
             now_mono - track.last_impulse_time
         ) <= cfg.impulse_memory_seconds
         is_horizontal = self._is_horizontal_posture(sample, track)
-        is_upright = self._is_upright_posture(sample)
+        is_upright = False if is_horizontal else self._is_upright_posture(sample, track)
+
+        if is_horizontal and recent_rapid_impulse:
+            track.post_impulse_horiz_streak += 1
+        elif not is_horizontal:
+            track.post_impulse_horiz_streak = 0
+
+        # Track established calm sleepers (non-falling horizontal people) so an active-track
+        # crossing ID swap onto their exact floor footprint never fires a false fall.
+        if (
+            is_horizontal
+            and not track.fall_confirmed
+            and not track.verifying_post_impact
+            and not recent_rapid_impulse
+        ):
+            track.calm_horizontal_streak += 1
+            if track.calm_horizontal_streak >= 8 and track.last_bbox_xyxy is not None:
+                bb = track.last_bbox_xyxy
+                zcx = 0.5 * float(bb[0] + bb[2])
+                zcy = 0.5 * float(bb[1] + bb[3])
+                zscale = max(float(bb[2] - bb[0]), float(bb[3] - bb[1]), 1.0)
+                self._calm_sleeper_zones[track.person_id] = (
+                    zcx,
+                    zcy,
+                    zscale,
+                    sample.kpts_px.copy(),
+                    sample.valid_mask.copy(),
+                    now_mono,
+                    False,
+                )
+        elif is_upright:
+            if track.calm_horizontal_streak >= 8 and track.person_id in self._calm_sleeper_zones:
+                # Former calm sleeper suddenly turned upright (e.g. ByteTrack crossing swap!)
+                z = self._calm_sleeper_zones[track.person_id]
+                self._calm_sleeper_zones[track.person_id] = (
+                    z[0], z[1], z[2], z[3], z[4], now_mono, True
+                )
+            track.calm_horizontal_streak = 0
+            track.had_calm_sleeper_overlap = False
+
+        if (
+            not track.fall_confirmed
+            and is_horizontal
+            and track.last_bbox_xyxy is not None
+            and (
+                track.had_calm_sleeper_overlap
+                or self._matches_displaced_calm_sleeper(
+                    track.person_id, track.last_bbox_xyxy, sample, now_mono
+                )
+            )
+        ):
+            track.had_calm_sleeper_overlap = True
+            track.verifying_post_impact = False
+            track.post_impact_steps_elapsed = 0
+            track.post_impact_horizontal_hits = 0
+            track.post_impact_upright_streak = 0
+            track.consecutive_pos_windows = 0
+            track.peak_event_prob = 0.0
+            track.last_impulse_time = -1e9
+            track.status = PersonStatus.ADL_SUPPRESSED
+            track.detail_note = "Sleeper crossing swap"
+            return None
 
         # --- State 1: Already confirmed fall -> hold until person recovers upright ---
         if track.fall_confirmed:
@@ -370,16 +799,25 @@ class MultiPersonFallTracker:
                     kinematics=kin,
                 )
 
+            # Extend verification while actively accumulating horizontal floor hits (prevents
+            # two-stage stumble->collapse from expiring on the exact step the body hits floor).
+            max_verif_steps = (
+                cfg.post_impact_window_steps + cfg.post_impact_min_horizontal_steps
+                if is_horizontal
+                else cfg.post_impact_window_steps
+            )
             # Cancel early if person clearly recovered upright (>=2 steps) or window expired
             if (
                 track.post_impact_upright_streak >= 2
-                or track.post_impact_steps_elapsed >= cfg.post_impact_window_steps
+                or track.post_impact_steps_elapsed >= max_verif_steps
             ):
+                recovered_upright = track.post_impact_upright_streak >= 2
                 track.verifying_post_impact = False
                 track.post_impact_upright_streak = 0
                 track.consecutive_pos_windows = 0
                 track.peak_event_prob = 0.0
-                track.last_impulse_time = -1e9
+                if recovered_upright:
+                    track.last_impulse_time = -1e9
                 track.status = PersonStatus.ADL_SUPPRESSED
                 track.detail_note = "Upright post-motion (sit/bend/crouch)"
                 return None
@@ -393,15 +831,26 @@ class MultiPersonFallTracker:
 
         # --- State 3: Normal monitoring -> check BiLSTM threshold + rapid kinematics ---
         if prob >= self.threshold:
+            track.calm_upright_streak = 0
             if recent_rapid_impulse:
                 track.consecutive_pos_windows += 1
                 track.peak_event_prob = max(track.peak_event_prob, prob)
 
                 if track.consecutive_pos_windows >= cfg.consecutive_positive_windows:
-                    # Enter post-impact horizontal verification (count current frame if already horizontal)
+                    # Enter post-impact horizontal verification (count current frame if already
+                    # horizontal; if the person has already lain flat post-impact for >=6 steps
+                    # while BiLSTM caught up, credit the sustained post-impact floor dwell).
+                    prior_hits = (
+                        min(
+                            track.post_impulse_horiz_streak,
+                            cfg.post_impact_min_horizontal_steps,
+                        )
+                        if (is_horizontal and track.post_impulse_horiz_streak >= 6)
+                        else (1 if is_horizontal else 0)
+                    )
                     track.verifying_post_impact = True
-                    track.post_impact_steps_elapsed = 1 if is_horizontal else 0
-                    track.post_impact_horizontal_hits = 1 if is_horizontal else 0
+                    track.post_impact_steps_elapsed = prior_hits
+                    track.post_impact_horizontal_hits = prior_hits
                     track.post_impact_upright_streak = 0
 
                     if (
@@ -447,6 +896,14 @@ class MultiPersonFallTracker:
         else:
             track.consecutive_pos_windows = 0
             track.peak_event_prob = 0.0
+            # Clear stale impulse memory once the person has settled calmly upright with low prob
+            # (prevents a brisk sit-down from leaking its impulse into a later gentle lie-down).
+            if is_upright and not has_rapid_kin:
+                track.calm_upright_streak += 1
+                if track.calm_upright_streak >= 2:
+                    track.last_impulse_time = -1e9
+            else:
+                track.calm_upright_streak = 0
             track.status = PersonStatus.NORMAL
             track.detail_note = ""
 
@@ -457,15 +914,18 @@ class MultiPersonFallTracker:
         new_raw_id: int,
         bbox: np.ndarray,
         kpts: np.ndarray,
+        new_sample: FramePoseSample,
         active_raw_ids: set[int],
         now_mono: float,
     ) -> PersonTrackState | None:
         """
-        Handle ByteTrack ID switches during rapid vertical->horizontal falls without
-        stealing a distinct person's track or confirmed-fall state when paths cross.
+        Handle ByteTrack ID switches during rapid vertical->horizontal falls and
+        post-motion-blur floor reappearances without stealing a distinct person's
+        track or confirmed-fall state when paths cross.
         """
         relink_win = self.pose_cfg.id_switch_relink_seconds
-        if relink_win <= 0.0:
+        blur_win = max(relink_win, self.pose_cfg.blur_fall_relink_seconds)
+        if blur_win <= 0.0:
             return None
 
         new_w = max(float(bbox[2] - bbox[0]), 1.0)
@@ -481,17 +941,25 @@ class MultiPersonFallTracker:
             & np.isfinite(kpts[:, 0])
             & np.isfinite(kpts[:, 1])
         )
+        new_is_inverted_fall = (
+            not new_sample.is_noisy_or_occluded
+            and new_sample.torso_ok
+            and new_sample.torso_angle >= 1.85
+            and new_sample.torso_dy <= -0.15
+            and (not new_sample.leg_ok or new_sample.leg_angle >= 1.0)
+        )
         # Core + ankle anchor indices (excludes noisy outstretched wrists/elbows)
         anchor_indices = np.array([0, 5, 6, 11, 12, 15, 16], dtype=np.int64)
 
         best_key: int | None = None
         best_dist = float("inf")
+        best_is_blur_recovery = False
 
         for cand_key, cand_tr in self.tracks.items():
-            if cand_key in active_raw_ids:
+            if cand_key == new_raw_id or cand_key in active_raw_ids:
                 continue
             dt = now_mono - cand_tr.last_seen_time
-            if dt <= 0.0 or dt > relink_win or cand_tr.last_bbox_xyxy is None:
+            if dt <= 0.0 or dt > blur_win or cand_tr.last_bbox_xyxy is None:
                 continue
 
             ob = cand_tr.last_bbox_xyxy
@@ -501,7 +969,8 @@ class MultiPersonFallTracker:
             old_cy = 0.5 * float(ob[1] + ob[3])
             old_scale = max(old_w, old_h)
             old_aspect = old_w / old_h
-            old_ref_scale = max(old_scale, cand_tr.ref_standing_h_px or 0.0)
+            cand_ref_h = cand_tr.ref_standing_h_px or cand_tr.ref_upper_h_px
+            old_ref_scale = max(old_scale, cand_ref_h or 0.0)
             ref_scale = max(old_scale, new_scale)
 
             # Bbox containment (handles YOLO briefly shrinking to partial body right before
@@ -514,68 +983,246 @@ class MultiPersonFallTracker:
             min_area = max(min(old_w * old_h, new_w * new_h), 1.0)
             containment = inter_area / min_area
 
-            # 1. Scale consistency (use standing ref scale or strong spatial containment)
             scale_ratio = min(old_ref_scale, new_scale) / max(old_ref_scale, new_scale)
-            if scale_ratio < 0.60 and not (containment >= 0.50 and new_aspect >= 1.0 and dt <= 0.35):
-                continue
-
-            # 2. Posture continuity: a confirmed/horizontal fallen track cannot instantly
-            #    become an upright standing person within <0.5s
-            if (cand_tr.fall_confirmed or old_aspect >= 1.20) and new_aspect < 0.65 and dt < 0.50:
-                continue
-
             center_dist = float(np.hypot(new_cx - old_cx, new_cy - old_cy)) / ref_scale
-
-            # 3. Median core/anchor joint distance (robust against single-limb proximity)
-            med_joint_dist: float | None = None
-            if cand_tr.samples and np.any(new_valid):
-                prev_s = cand_tr.samples[-1]
-                both_valid = prev_s.valid_mask & new_valid
-                anchor_valid = both_valid[anchor_indices]
-                if int(anchor_valid.sum()) >= 2:
-                    idx_use = anchor_indices[anchor_valid]
-                    j_dists = (
-                        np.linalg.norm(
-                            kpts[idx_use, :2] - prev_s.kpts_px[idx_use, :2], axis=-1
-                        )
-                        / ref_scale
-                    )
-                    med_joint_dist = float(np.median(j_dists))
-                elif int(both_valid.sum()) >= 3:
-                    j_dists = (
-                        np.linalg.norm(
-                            kpts[both_valid, :2] - prev_s.kpts_px[both_valid, :2], axis=-1
-                        )
-                        / ref_scale
-                    )
-                    med_joint_dist = float(np.median(j_dists))
-
-            is_fall_aspect_switch = (
-                (old_aspect < 0.85 and new_aspect >= 0.85)
-                or (old_aspect >= 0.85 and new_aspect >= 0.85 and dt <= 0.25)
-                or (containment >= 0.50 and new_aspect >= 1.0 and dt <= 0.35)
+            new_is_upright = (
+                not new_sample.is_noisy_or_occluded
+                and not new_is_inverted_fall
+                and self._is_upright_posture(new_sample, cand_tr)
             )
-            max_center = 0.55 if is_fall_aspect_switch else 0.35
-            max_joint = 0.60 if (containment >= 0.50 and is_fall_aspect_switch) else (0.50 if is_fall_aspect_switch else 0.35)
+            new_looks_standing = new_is_upright or (
+                new_aspect < 0.65 and not new_is_inverted_fall
+            )
 
-            if center_dist > max_center:
-                continue
-            if med_joint_dist is not None and med_joint_dist > max_joint:
+            # Posture continuity guard: a confirmed/verifying fallen track must never be
+            # stolen by an upright bystander walking past (even after >0.5s occlusion),
+            # a horizontal lying track cannot instantaneously become upright, and an
+            # actively falling track must not be stolen by a distinct upright bystander.
+            if (cand_tr.fall_confirmed or cand_tr.verifying_post_impact) and new_looks_standing:
                 continue
 
-            score = (
-                0.5 * (center_dist + med_joint_dist)
-                if med_joint_dist is not None
-                else center_dist
+            if old_aspect >= 1.20 and new_looks_standing and dt < 0.85:
+                continue
+
+            cand_actively_falling = (
+                cand_tr.last_prob >= self.threshold
+                and cand_tr.ref_standing_h_px is not None
             )
-            if score < best_dist:
-                best_dist = score
-                best_key = cand_key
+            if (
+                cand_actively_falling
+                and new_looks_standing
+                and (scale_ratio < 0.75 or center_dist > 0.25)
+            ):
+                continue
+
+            # --- Path A: Standard short-window ByteTrack ID-switch relink (dt <= relink_win) ---
+            matched_standard = False
+            if relink_win > 0.0 and dt <= relink_win:
+                # Reject physically impossible instantaneous standing/leaning -> flat sleeper snaps
+                # (e.g. caregiver stepping away revealing an already-sleeping person 67-100ms later)
+                unphysical_snap = False
+                if (
+                    dt < 0.25
+                    and cand_tr.samples
+                    and not new_sample.is_noisy_or_occluded
+                    and not new_is_inverted_fall
+                ):
+                    prev_s_chk = cand_tr.samples[-1]
+                    if prev_s_chk.torso_ok and new_sample.torso_ok:
+                        dta = new_sample.torso_angle - prev_s_chk.torso_angle
+                        if dta >= 0.70 and (dta / max(dt, 0.033)) >= 6.0:
+                            unphysical_snap = True
+
+                scale_ok = (not unphysical_snap) and (
+                    scale_ratio >= 0.60
+                    or (
+                        scale_ratio >= 0.45
+                        and containment >= 0.50
+                        and (new_aspect >= 0.85 or new_is_inverted_fall)
+                        and dt <= 0.35
+                    )
+                )
+                if scale_ok:
+                    # Median core/anchor joint distance (robust against single-limb proximity)
+                    med_joint_dist: float | None = None
+                    if cand_tr.samples and np.any(new_valid):
+                        prev_s = cand_tr.samples[-1]
+                        both_valid = prev_s.valid_mask & new_valid
+                        anchor_valid = both_valid[anchor_indices]
+                        if int(anchor_valid.sum()) >= 2:
+                            idx_use = anchor_indices[anchor_valid]
+                            j_dists = (
+                                np.linalg.norm(
+                                    kpts[idx_use, :2] - prev_s.kpts_px[idx_use, :2],
+                                    axis=-1,
+                                )
+                                / ref_scale
+                            )
+                            med_joint_dist = float(np.median(j_dists))
+                        elif int(both_valid.sum()) >= 3:
+                            j_dists = (
+                                np.linalg.norm(
+                                    kpts[both_valid, :2] - prev_s.kpts_px[both_valid, :2],
+                                    axis=-1,
+                                )
+                                / ref_scale
+                            )
+                            med_joint_dist = float(np.median(j_dists))
+
+                    is_fall_aspect_switch = (
+                        (old_aspect < 0.85 and new_aspect >= 0.85)
+                        or (old_aspect >= 0.85 and new_aspect >= 0.85 and dt <= 0.25)
+                        or (containment >= 0.50 and new_aspect >= 0.85 and dt <= 0.35)
+                        or new_is_inverted_fall
+                    )
+                    max_center = 0.55 if is_fall_aspect_switch else 0.35
+                    max_joint = (
+                        0.60
+                        if (containment >= 0.50 and is_fall_aspect_switch)
+                        else (0.50 if is_fall_aspect_switch else 0.35)
+                    )
+
+                    if center_dist <= max_center and (
+                        med_joint_dist is None or med_joint_dist <= max_joint
+                    ):
+                        score = (
+                            0.5 * (center_dist + med_joint_dist)
+                            if med_joint_dist is not None
+                            else center_dist
+                        )
+                        if score < best_dist:
+                            best_dist = score
+                            best_key = cand_key
+                            best_is_blur_recovery = False
+                        matched_standard = True
+
+            if matched_standard:
+                continue
+
+            # --- Path B: Blur/occlusion fall recovery (dt <= blur_fall_relink_seconds) ---
+            # Recovers a person who vanished right after BiLSTM detected fall onset (e.g.,
+            # heavy motion blur dropping off a ball/bed/chair or legs-occluded collapse)
+            # and reappears collapsed horizontally on the floor below — still gated by
+            # post-impact verification. Supports `ref_upper_h_px` when legs were occluded.
+            if (
+                dt < 0.20
+                or scale_ratio < 0.45
+                or new_sample.is_noisy_or_occluded
+                or new_is_upright
+                or (new_aspect < 0.85 and not new_is_inverted_fall)
+                or cand_ref_h is None
+                or cand_ref_h <= 20.0
+            ):
+                continue
+
+            dy_down = new_cy - old_cy
+            dx_abs = abs(new_cx - old_cx)
+            collapsed_height = new_h <= 0.65 * old_ref_scale
+
+            if cand_tr.fall_confirmed:
+                # Re-attach an already-confirmed fallen track that briefly occluded on the floor
+                if (
+                    collapsed_height
+                    and abs(dy_down) <= 0.35 * old_ref_scale
+                    and dx_abs <= 0.45 * old_ref_scale
+                ):
+                    score = 1.0 + center_dist
+                    if score < best_dist:
+                        best_dist = score
+                        best_key = cand_key
+                        best_is_blur_recovery = False
+                continue
+
+            prev_last_s = cand_tr.samples[-1] if cand_tr.samples else None
+            # Reject mild crouched-on-feet stances (<49 deg tilt with planted ankles) and slow
+            # ADL_SUPPRESSED stoops/walks from Path B; allow verifying_post_impact, severe fall
+            # tilt/legs-occluded onset, or true elevated whole-body free-fall drops.
+            severe_consec_onset = (
+                cand_tr.consecutive_pos_windows >= 1
+                and (
+                    prev_last_s is None
+                    or not prev_last_s.leg_ok
+                    or (
+                        prev_last_s.torso_angle >= 0.85
+                        if prev_last_s.torso_ok
+                        else prev_last_s.leg_angle >= 0.85
+                    )
+                )
+            )
+            elevated_freefall_onset = (
+                cand_tr.last_prob >= self.threshold
+                and cand_tr.last_kinematics is not None
+                and cand_tr.last_kinematics.recent_downward_velocity >= 0.055
+                and cand_tr.last_kinematics.recent_hip_ok
+                and cand_tr.last_kinematics.recent_hip_downward_velocity >= 0.050
+                and (
+                    not cand_tr.last_kinematics.recent_ankle_ok
+                    or cand_tr.last_kinematics.recent_ankle_downward_velocity >= 0.045
+                )
+            )
+            had_fall_onset = (
+                cand_tr.verifying_post_impact
+                or severe_consec_onset
+                or elevated_freefall_onset
+            )
+            if not (had_fall_onset and collapsed_height):
+                continue
+
+            already_tilted_low = (
+                cand_tr.consecutive_pos_windows >= 1
+                and (
+                    old_aspect >= 0.85
+                    or (
+                        cand_tr.last_kinematics is not None
+                        and cand_tr.last_kinematics.curr_torso_angle >= 0.70
+                    )
+                )
+            )
+            if cand_tr.verifying_post_impact:
+                # Allow both floor-level occlusion and elevated drops off bed/step into floor zone
+                spatial_ok = (
+                    dy_down >= -0.35 * old_ref_scale
+                    and dy_down <= 1.25 * old_ref_scale
+                    and dx_abs <= 0.75 * old_ref_scale
+                )
+            elif already_tilted_low:
+                # Already substantially tilted/lowered before vanishing: remaining drop to floor
+                # can be smaller than 0.18 * standing_h
+                spatial_ok = (
+                    dy_down >= -0.10 * old_ref_scale
+                    and dy_down <= 1.25 * old_ref_scale
+                    and dx_abs <= 0.75 * old_ref_scale
+                )
+            else:
+                # Dropped downward from upright/elevated stance into floor zone below
+                spatial_ok = (
+                    dy_down >= 0.18 * old_ref_scale
+                    and dy_down <= 1.25 * old_ref_scale
+                    and dx_abs <= 0.85 * old_ref_scale
+                )
+
+            if spatial_ok:
+                score = 1.0 + float(np.hypot(dx_abs, max(0.0, dy_down))) / old_ref_scale
+                if score < best_dist:
+                    best_dist = score
+                    best_key = cand_key
+                    best_is_blur_recovery = True
 
         if best_key is None:
             return None
 
         inherited = self.tracks.pop(best_key)
+        if best_is_blur_recovery and not inherited.fall_confirmed:
+            inherited.peak_event_prob = max(
+                inherited.peak_event_prob, inherited.last_prob
+            )
+            inherited.last_impulse_time = now_mono
+            # Always reset post-impact counters on Path B floor reappearance so a track
+            # that entered blur at steps_elapsed=5 gets a fresh verification window on floor.
+            inherited.verifying_post_impact = True
+            inherited.post_impact_steps_elapsed = 0
+            inherited.post_impact_horizontal_hits = 0
+            inherited.post_impact_upright_streak = 0
         self.tracks[new_raw_id] = inherited
         return inherited
 
@@ -601,6 +1248,7 @@ class MultiPersonFallTracker:
             render_items:    List of PersonRenderInfo for OpenCV overlay
             confirmed_falls: List of newly confirmed FallConfirmationEvent triggers
         """
+        eff_mono = self._normalize_monotonic_clock(now_mono)
         render_items: list[PersonRenderInfo] = []
         confirmed_falls: list[FallConfirmationEvent] = []
 
@@ -609,25 +1257,73 @@ class MultiPersonFallTracker:
         pending_render_idx: list[int] = []
         active_raw_ids = {int(tid) for tid in track_ids}
 
+        # Deduplicate same-frame duplicate raw_pid entries by keeping highest-quality keypoints
+        dedup_indices: dict[int, tuple[int, FramePoseSample]] = {}
+        ordered_raw_pids: list[int] = []
         for idx in range(len(track_ids)):
             raw_pid = int(track_ids[idx])
+            kpts = np.asarray(keypoints_batch[idx], dtype=np.float32)
+            sample = extract_frame_sample(
+                kpts,
+                min_kpt_conf=self.pose_cfg.min_keypoint_conf,
+                min_frame_mean_conf=self.pose_cfg.min_frame_mean_conf,
+                min_valid_keypoints=self.pose_cfg.min_valid_keypoints,
+                timestamp_mono=eff_mono,
+            )
+            prev_entry = dedup_indices.get(raw_pid)
+            if prev_entry is None:
+                dedup_indices[raw_pid] = (idx, sample)
+                ordered_raw_pids.append(raw_pid)
+            else:
+                _, prev_sample = prev_entry
+                if (
+                    (not sample.is_noisy_or_occluded and prev_sample.is_noisy_or_occluded)
+                    or (
+                        sample.is_noisy_or_occluded == prev_sample.is_noisy_or_occluded
+                        and (sample.valid_count, sample.mean_conf_valid)
+                        > (prev_sample.valid_count, prev_sample.mean_conf_valid)
+                    )
+                ):
+                    dedup_indices[raw_pid] = (idx, sample)
+
+        # Pre-scan for active established calm sleepers that abruptly flipped upright on this
+        # frame (ByteTrack crossing ID swap) before processing other tracks in the same frame.
+        for raw_pid in ordered_raw_pids:
+            _, sample = dedup_indices[raw_pid]
+            tr_pre = self.tracks.get(raw_pid)
+            if (
+                tr_pre is not None
+                and tr_pre.calm_horizontal_streak >= 8
+                and not sample.is_noisy_or_occluded
+                and self._is_upright_posture(sample, tr_pre)
+                and tr_pre.person_id in self._calm_sleeper_zones
+            ):
+                z = self._calm_sleeper_zones[tr_pre.person_id]
+                self._calm_sleeper_zones[tr_pre.person_id] = (
+                    z[0], z[1], z[2], z[3], z[4], eff_mono, True
+                )
+
+        for raw_pid in ordered_raw_pids:
+            idx, sample = dedup_indices[raw_pid]
             bbox = np.asarray(bboxes_xyxy[idx], dtype=np.float32)
             kpts = np.asarray(keypoints_batch[idx], dtype=np.float32)
 
             track = self.tracks.get(raw_pid)
-            if track is None:
-                track = self._try_relink_switched_track(
+            # Retry relinking if track is new OR was previously created only from noisy/occluded
+            # frame(s) (`valid_frames == 0`) so 1 blurred reappearance frame cannot poison Path B.
+            if track is None or (track.valid_frames == 0 and not sample.is_noisy_or_occluded):
+                relinked = self._try_relink_switched_track(
                     new_raw_id=raw_pid,
                     bbox=bbox,
                     kpts=kpts,
+                    new_sample=sample,
                     active_raw_ids=active_raw_ids,
-                    now_mono=now_mono,
+                    now_mono=eff_mono,
                 )
+                if relinked is not None:
+                    track = relinked
             if track is None:
-                used_canonical_ids = {tr.person_id for tr in self.tracks.values()}
-                canonical_pid = raw_pid
-                if canonical_pid in used_canonical_ids:
-                    canonical_pid = max(used_canonical_ids, default=0) + 1
+                canonical_pid = self._allocate_canonical_pid(raw_pid)
                 track = PersonTrackState(
                     person_id=canonical_pid,
                     seq_len=self.seq_len,
@@ -636,18 +1332,10 @@ class MultiPersonFallTracker:
                 self.tracks[raw_pid] = track
 
             pid = track.person_id
+            prev_bbox = track.last_bbox_xyxy
             track.seen_frames += 1
-            track.last_seen_time = now_mono
+            track.last_seen_time = eff_mono
             track.last_bbox_xyxy = bbox.copy()
-
-            # 1. Occlusion / low-confidence frame check (< 0.20 keypoint confidence)
-            sample = extract_frame_sample(
-                kpts,
-                min_kpt_conf=self.pose_cfg.min_keypoint_conf,
-                min_frame_mean_conf=self.pose_cfg.min_frame_mean_conf,
-                min_valid_keypoints=self.pose_cfg.min_valid_keypoints,
-                timestamp_mono=now_mono,
-            )
 
             if sample.is_noisy_or_occluded:
                 # Ignore noisy frames during heavy occlusion: do NOT push into sliding window
@@ -678,16 +1366,87 @@ class MultiPersonFallTracker:
                 )
                 continue
 
-            # 2. Strided frame sampling per tracked person (frame_stride = 2 on valid frames)
+            # Same-ID motion-blur / occlusion gap recovery (0.45s..2.0s):
+            # When ByteTrack preserves the same ID across a total dropout or low-conf blur
+            # where an upright standing person reappears collapsed horizontally in place,
+            # latch `last_impulse_time` so BiLSTM + 3-step horizontal verification can confirm.
+            if (
+                not track.fall_confirmed
+                and len(track.samples) >= 2
+                and prev_bbox is not None
+            ):
+                prev_s = track.samples[-1]
+                gap_dt = eff_mono - prev_s.timestamp_mono
+                if (
+                    0.45 <= gap_dt <= 2.0
+                    and self._is_upright_posture(prev_s, track)
+                    and not self._is_horizontal_posture(prev_s, track)
+                    and self._is_horizontal_posture(sample, track)
+                ):
+                    ref_h = track.ref_standing_h_px or track.ref_upper_h_px or prev_s.h_px
+                    new_w = max(float(bbox[2] - bbox[0]), 1.0)
+                    new_h = max(float(bbox[3] - bbox[1]), 1.0)
+                    new_cx = 0.5 * float(bbox[0] + bbox[2])
+                    new_cy = 0.5 * float(bbox[1] + bbox[3])
+                    old_w = max(float(prev_bbox[2] - prev_bbox[0]), 1.0)
+                    old_h = max(float(prev_bbox[3] - prev_bbox[1]), 1.0)
+                    old_cx = 0.5 * float(prev_bbox[0] + prev_bbox[2])
+                    old_cy = 0.5 * float(prev_bbox[1] + prev_bbox[3])
+                    old_ref_scale = max(old_w, old_h, ref_h or 0.0, 1.0)
+                    new_scale = max(new_w, new_h, 1.0)
+                    scale_ratio = min(old_ref_scale, new_scale) / max(old_ref_scale, new_scale)
+                    dy_down = new_cy - old_cy
+                    dx_abs = abs(new_cx - old_cx)
+                    if (
+                        ref_h > 20.0
+                        and sample.h_px <= 0.65 * ref_h
+                        and scale_ratio >= 0.45
+                        and dx_abs <= 0.85 * old_ref_scale
+                        and -0.15 * old_ref_scale <= dy_down <= 1.25 * old_ref_scale
+                    ):
+                        track.last_impulse_time = eff_mono
+
+            # 2. Fractional phase-accumulator strided resampling targeting the exact
+            #    training cadence (30 FPS / frame_stride = 15.0 Hz when frame_stride=2):
+            #    - <=15 FPS -> keeps every frame (no scarce frames dropped)
+            #    - 18-24 FPS -> resamples smoothly to 15.0 Hz (eliminates 18-19 FPS cliff)
+            #    - 30 FPS   -> exact stride 2 (15.0 Hz)
+            #    - 60 FPS   -> exact stride 4 (15.0 Hz)
             track.valid_frames += 1
-            is_stride_tick = (track.valid_frames - 1) % self.frame_stride == 0
+            target_dt = self.frame_stride / 30.0
+            init_accum = 0.5 * target_dt - 1e-5
+            if self.frame_stride <= 1 or len(track.samples) == 0:
+                is_stride_tick = True
+                track.sample_dt_accum = init_accum
+                track.prev_valid_mono = eff_mono
+            elif track.prev_valid_mono is not None and eff_mono > track.prev_valid_mono:
+                dt_step = eff_mono - track.prev_valid_mono
+                track.prev_valid_mono = eff_mono
+                if dt_step >= target_dt:
+                    is_stride_tick = True
+                    track.sample_dt_accum = init_accum
+                else:
+                    track.sample_dt_accum += dt_step
+                    if track.sample_dt_accum >= target_dt:
+                        is_stride_tick = True
+                        track.sample_dt_accum -= target_dt
+                        if track.sample_dt_accum >= target_dt:
+                            track.sample_dt_accum = init_accum
+                    else:
+                        is_stride_tick = False
+            elif eff_mono > 0.0 and eff_mono == track.last_sample_time:
+                is_stride_tick = False
+            else:
+                is_stride_tick = (track.valid_frames - 1) % self.frame_stride == 0
+                track.prev_valid_mono = eff_mono
             if is_stride_tick:
+                track.last_sample_time = eff_mono
                 track.samples.append(sample)
                 self._update_standing_reference(track, sample)
 
             if len(track.samples) < self.min_warmup:
                 track.status = PersonStatus.WARMUP
-                track.detail_note = f"{len(track.samples)}/{self.seq_len}"
+                track.detail_note = f"{len(track.samples)}/{self.min_warmup}"
                 render_items.append(
                     PersonRenderInfo(
                         person_id=pid,
@@ -713,6 +1472,8 @@ class MultiPersonFallTracker:
                     status=track.status,
                     probability=track.last_prob,
                     detail_note=track.detail_note,
+                    attn_weights=track.last_attn_weights if self.collect_explanations else None,
+                    joint_importance=track.last_joint_importance if self.collect_explanations else None,
                 )
             )
 
@@ -725,17 +1486,25 @@ class MultiPersonFallTracker:
             std_batch = standardize_features(
                 feat_batch, self.classifier.meta.mean, self.classifier.meta.std
             )
-            probs = self.classifier.predict_standardized_batch(std_batch)
+            attn_batch: np.ndarray | None = None
+            joint_batch: np.ndarray | None = None
+            if self.collect_explanations and hasattr(self.classifier, "predict_with_explanation"):
+                probs, attn_batch, joint_batch = self.classifier.predict_with_explanation(std_batch)
+            else:
+                probs = self.classifier.predict_standardized_batch(std_batch)
 
             for b_i, (track, sample, _) in enumerate(pending_eval):
                 prob = float(probs[b_i])
+                if attn_batch is not None and joint_batch is not None:
+                    track.last_attn_weights = attn_batch[b_i].copy()
+                    track.last_joint_importance = joint_batch[b_i].copy()
                 kin = compute_window_kinematics(track.samples, feat_batch[b_i])
                 evt = self._update_track_decision(
                     track=track,
                     prob=prob,
                     sample=sample,
                     kin=kin,
-                    now_mono=now_mono,
+                    now_mono=eff_mono,
                     now_wall=now_wall,
                 )
                 if evt is not None:
@@ -745,14 +1514,37 @@ class MultiPersonFallTracker:
                 render_items[r_idx].status = track.status
                 render_items[r_idx].probability = track.last_prob
                 render_items[r_idx].detail_note = track.detail_note
+                if self.collect_explanations:
+                    render_items[r_idx].attn_weights = track.last_attn_weights
+                    render_items[r_idx].joint_importance = track.last_joint_importance
 
-        # 4. Garbage-collect stale tracks that left camera view
+        # 4. Garbage-collect stale tracks that left camera view (recording evicted canonical
+        #    IDs so distinct newly entering people never inherit another person's cooldown)
         stale_ids = [
-            pid
-            for pid, tr in self.tracks.items()
-            if (now_mono - tr.last_seen_time) > self.pose_cfg.max_lost_seconds
+            rid
+            for rid, tr in self.tracks.items()
+            if (eff_mono - tr.last_seen_time) > self.pose_cfg.max_lost_seconds
         ]
-        for pid in stale_ids:
-            del self.tracks[pid]
+        for rid in stale_ids:
+            evicted = self.tracks.pop(rid)
+            self._evicted_canonical_pids[evicted.person_id] = eff_mono
+
+        # Prune expired evicted-ID tombstones (>300s) and calm-sleeper zones (>2.0s) for 24/7 bounds
+        if self._evicted_canonical_pids:
+            expired_evicted = [
+                cpid
+                for cpid, ev_t in self._evicted_canonical_pids.items()
+                if (eff_mono - ev_t) > 300.0
+            ]
+            for cpid in expired_evicted:
+                del self._evicted_canonical_pids[cpid]
+        if self._calm_sleeper_zones:
+            expired_zones = [
+                zpid
+                for zpid, zval in self._calm_sleeper_zones.items()
+                if (eff_mono - zval[5]) > 2.0
+            ]
+            for zpid in expired_zones:
+                del self._calm_sleeper_zones[zpid]
 
         return render_items, confirmed_falls

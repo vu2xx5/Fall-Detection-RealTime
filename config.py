@@ -8,12 +8,28 @@ model checkpoint paths, and default video input source.
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Union
-from urllib.parse import urlsplit, urlunsplit
 
 PROJECT_DIR = Path(__file__).resolve().parent
+
+
+def _parse_dotenv_value(raw_val: str) -> str:
+    """Parse a .env value, preserving '#' inside quotes and stripping unquoted inline comments."""
+    val = raw_val.strip()
+    if not val:
+        return ""
+    if val[0] in ('"', "'"):
+        quote = val[0]
+        end_idx = val.find(quote, 1)
+        if end_idx != -1:
+            return val[1:end_idx]
+        return val[1:]
+    if val.startswith("#"):
+        return ""
+    return re.split(r"\s+#", val, maxsplit=1)[0].strip()
 
 
 def _load_dotenv(env_path: Path) -> None:
@@ -21,17 +37,22 @@ def _load_dotenv(env_path: Path) -> None:
     if not env_path.is_file():
         return
     try:
-        for raw_line in env_path.read_text(encoding="utf-8").splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            key, val = line.split("=", 1)
-            key = key.strip()
-            val = val.strip().strip('"').strip("'")
-            if key:
-                os.environ.setdefault(key, val)
-    except OSError:
-        pass
+        content = env_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export") and len(line) > 6 and line[6] in (" ", "\t"):
+            line = line[6:].strip()
+        if "=" not in line:
+            continue
+        key, raw_val = line.split("=", 1)
+        key = key.strip()
+        val = _parse_dotenv_value(raw_val)
+        if key:
+            os.environ.setdefault(key, val)
 
 
 _load_dotenv(PROJECT_DIR / ".env")
@@ -47,7 +68,13 @@ TELEGRAM_CHAT_ID: str = os.getenv("TELEGRAM_CHAT_ID", "YOUR_TELEGRAM_CHAT_ID")
 
 # 2. Model Checkpoint Paths
 BILSTM_CHECKPOINT_PATH: str = str(PROJECT_DIR / "fall_bilstm_v2.pt")
-YOLO_POSE_WEIGHTS: str = str(PROJECT_DIR / "yolo11n-pose.pt")
+# Prefer stronger yolo11s-pose.pt if available locally; fall back cleanly to base yolo11n-pose.pt
+_PREFERRED_YOLO_WEIGHTS = PROJECT_DIR / "yolo11s-pose.pt"
+YOLO_POSE_WEIGHTS: str = str(
+    _PREFERRED_YOLO_WEIGHTS
+    if _PREFERRED_YOLO_WEIGHTS.exists()
+    else (PROJECT_DIR / "yolo11n-pose.pt")
+)
 
 # 3. Input Video Source:
 #    - Webcam index: 0, 1, ...
@@ -63,23 +90,36 @@ INFERENCE_DEVICE: str = "auto"
 # ==============================================================================
 
 
+_CUSTOM_TRACKER_CFG = PROJECT_DIR / "bytetrack_fall.yaml"
+TRACKER_CONFIG_PATH: str = (
+    str(_CUSTOM_TRACKER_CFG) if _CUSTOM_TRACKER_CFG.exists() else "bytetrack.yaml"
+)
+
+
 @dataclass
 class PoseTrackingConfig:
     """YOLOv11-Pose & multi-person tracker settings."""
 
     yolo_weights: str = YOLO_POSE_WEIGHTS
-    tracker_config: str = "bytetrack.yaml"
-    det_conf: float = 0.25
+    tracker_config: str = TRACKER_CONFIG_PATH
+    # 0.15 aligns with bytetrack_fall.yaml track_low_thresh=0.15 for 2nd-stage track
+    # recovery during occluded/horizontal falls while keeping new_track_thresh=0.18.
+    det_conf: float = 0.15
     det_iou: float = 0.50
     imgsz: int = 640
-    # Keypoint & frame occlusion filtering (must match training threshold 0.20)
+    # Keypoint & frame occlusion filtering (`min_keypoint_conf=0.20` matches training;
+    # `min_frame_mean_conf=0.32` rejects low-confidence clutter hallucinations while
+    # preserving genuine partial-body detections with conf >= 0.40)
     min_keypoint_conf: float = 0.20
-    min_frame_mean_conf: float = 0.20
+    min_frame_mean_conf: float = 0.32
     min_valid_keypoints: int = 4
     # Memory cleanup for tracks that leave the camera view
     max_lost_seconds: float = 4.0
     # Re-link window when ByteTrack switches ID due to rapid standing->horizontal bbox IoU drop
     id_switch_relink_seconds: float = 1.0
+    # Extended recovery window when a person with active fall onset vanishes into heavy
+    # motion blur / occlusion and reappears collapsed horizontally on the floor below
+    blur_fall_relink_seconds: float = 3.5
 
 
 @dataclass
@@ -87,14 +127,16 @@ class BiLSTMConfig:
     """BiLSTM checkpoint & sliding-window inference settings."""
 
     checkpoint_path: str = BILSTM_CHECKPOINT_PATH
+    # Runtime inference backend: "auto" (by extension), "pytorch", "onnx", or "tensorrt"
+    backend: str = "auto"
     # None = automatically use metadata stored inside fall_bilstm_v2.pt
     # (threshold=0.4581, seq_len=30, frame_stride=2, in_dim=108, hidden=96, dropout=0.35)
     override_threshold: float | None = None
     override_seq_len: int | None = None
     override_frame_stride: int | None = None
     # Minimum strided frames buffered before running inference (left-padded with first frame
-    # until full 30-frame window is filled, enabling detection on short clips too)
-    min_warmup_steps: int = 15
+    # until full 30-frame window is filled: 8 strided steps = ~0.5s at 30 FPS)
+    min_warmup_steps: int = 8
 
 
 @dataclass
@@ -138,8 +180,10 @@ class AntiADLConfig:
     upright_leg_min_dy_ratio: float = 0.42        # min (ankle_y - hip_y) / h_px for upright/kneeling legs
     max_horizontal_torso_dy: float = 0.25         # max normalized (hip_y - shoulder_y)
     foreshortened_height_ratio: float = 0.55      # h_px / standing_ref_h_px for axial falls
-    # Minimum recent pelvis/hip speed (body-lengths/step) to reject stationary-seat recliners & desk ducks
+    # Minimum recent pelvis/hip speed & downward drop (body-lengths/step) to reject
+    # stationary-seat recliners, rolling-chair scoots, desk slumps, and upward stand-up lunges
     min_hip_velocity: float = 0.015
+    min_hip_downward_velocity: float = 0.0085
 
     # 4. Recovery / reset criteria once a fall has been confirmed
     recovery_upright_steps: int = 8
@@ -168,6 +212,8 @@ class DisplayConfig:
     window_name: str = "Real-Time Fall Detection (YOLOv11-Pose + ImprovedBiLSTM v2)"
     save_output_path: str | None = None
     draw_skeleton: bool = True
+    # Optional realtime explainability overlay (Temporal Attention sparkline + Joint heatmap)
+    explain_hud: bool = False
     rtsp_reconnect_delay_seconds: float = 2.0
     rtsp_max_reconnect_attempts: int = 30
 
@@ -192,28 +238,9 @@ class SystemConfig:
         if src_str.isascii() and src_str.isdigit():
             return f"Webcam #{int(src_str)}"
         if src_str.lower().startswith(
-            ("rtsp://", "rtsps://", "http://", "https://", "rtmp://")
+            ("rtsp://", "rtsps://", "http://", "https://", "rtmp://", "rtmps://")
         ):
-            # Redact embedded userinfo credentials safely (supports '@' in password,
-            # ignores '@' in query/path, and survives malformed IPv6 brackets).
-            try:
-                parts = urlsplit(src_str)
-            except ValueError:
-                scheme, rest = src_str.split("://", 1)
-                auth_end = len(rest)
-                for sep in ("/", "?", "#"):
-                    idx = rest.find(sep)
-                    if idx != -1:
-                        auth_end = min(auth_end, idx)
-                authority = rest[:auth_end]
-                if "@" in authority:
-                    host_part = authority.rsplit("@", 1)[1]
-                    return f"{scheme}://***@{host_part}{rest[auth_end:]}"
-                return src_str
-            if "@" in parts.netloc:
-                host_part = parts.netloc.rsplit("@", 1)[1]
-                return urlunsplit(
-                    (parts.scheme, f"***@{host_part}", parts.path, parts.query, parts.fragment)
-                )
-            return src_str
+            from stream_loader import redact_url_credentials
+
+            return str(redact_url_credentials(src_str))
         return Path(src_str).name
