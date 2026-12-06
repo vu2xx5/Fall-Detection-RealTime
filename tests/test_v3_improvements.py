@@ -47,6 +47,7 @@ from training.datasets import (
     merge_sources_to_raw_memmap,
 )
 from training.extract_public_datasets import (
+    extract_video_raw52,
     parse_le2i_annotation,
     parse_urfd_fall_csv,
     slice_sequence_to_windows,
@@ -197,6 +198,29 @@ def test_public_dataset_parsers_le2i_urfd_and_window_slicer(tmp_path: Path) -> N
     border_labels[56:60] = 1  # only 2 steps after stride 2 -> 0 < n_fall < 5
     xs, ys, gs, vs = slice_sequence_to_windows(raw_seq, border_labels, "le2i:test", seq_len=30, frame_stride=2)
     assert all(y_i == 0 for y_i in ys)
+
+
+def test_safe_ffmpeg_video_extraction_and_corrupt_file_skip(tmp_path: Path) -> None:
+    from ultralytics import YOLO
+
+    # 1. Valid video extracted via isolated `ffmpeg -an` subprocess + batched stride=2
+    vid_path = build_real_pixel_video(tmp_path / "sample_walk.mp4", mode="standing_walk")
+    pose_model = YOLO(str(ROOT_DIR / "yolo11n-pose.pt"))
+    raw_seq = extract_video_raw52(
+        vid_path, pose_model, imgsz=320, device="cpu", frame_stride=2, batch_size=8
+    )
+    assert raw_seq.shape[0] == 100 and raw_seq.shape[1] == RAW_DIM
+    # Strided indices (0, 2, 4...) have valid detections; odd skipped frames are zero
+    assert np.any(raw_seq[::2] > 0.0)
+    assert np.all(raw_seq[1::2] == 0.0)
+
+    # 2. Corrupt binary .avi must be skipped cleanly without crashing Python/FFmpeg
+    corrupt_avi = tmp_path / "corrupt_mp3_header.avi"
+    corrupt_avi.write_bytes(b"RIFF\x00\x00\x00\x00AVI BAD_MP3_HEADER_DATA" * 64)
+    raw_bad = extract_video_raw52(
+        corrupt_avi, pose_model, imgsz=320, device="cpu", frame_stride=2, batch_size=8
+    )
+    assert raw_bad.shape == (0, RAW_DIM)
 
 
 # ==============================================================================

@@ -19,11 +19,12 @@ import logging
 import os
 import pickle
 import re
+import shutil
 import subprocess
 import urllib.request
 import zipfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 import cv2
 import numpy as np
@@ -112,37 +113,189 @@ def _select_primary_person_kpts(result: Any) -> np.ndarray:
     return kpts_all[best_idx, :17, :3]
 
 
+def _probe_video_wh(video_path: Path) -> tuple[int, int] | None:
+    """Probe video width/height via isolated `ffprobe` (video stream only, no audio decoding)."""
+    ffprobe_bin = shutil.which("ffprobe")
+    if not ffprobe_bin:
+        return None
+    try:
+        proc = subprocess.run(
+            [
+                ffprobe_bin,
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=width,height",
+                "-of",
+                "json",
+                str(video_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout:
+            return None
+        info = json.loads(proc.stdout)
+        streams = info.get("streams") or []
+        if not streams:
+            return None
+        w = int(streams[0].get("width", 0))
+        h = int(streams[0].get("height", 0))
+        if w > 0 and h > 0:
+            return w, h
+    except Exception as exc:
+        logger.debug("ffprobe failed for %s: %s", video_path, exc)
+    return None
+
+
+def _read_exact(stream: Any, num_bytes: int) -> bytes:
+    """Read exactly `num_bytes` from a pipe unless EOF is reached."""
+    chunks: list[bytes] = []
+    remaining = num_bytes
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def _iter_video_frames_safe(video_path: Path) -> Iterator[np.ndarray]:
+    """
+    Yield BGR frames safely via an isolated `ffmpeg -an` subprocess so corrupted audio
+    streams (e.g. Le2i `.avi` `mp3float` header bugs) NEVER cause C++ heap corruption
+    (`corrupted size vs. prev_size`) inside the main Python/Colab kernel process.
+    Falls back to `cv2.VideoCapture` only when `ffmpeg`/`ffprobe` are unavailable.
+    """
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin:
+        wh = _probe_video_wh(video_path)
+        if wh is None:
+            logger.warning("Skipping corrupt or unreadable video (ffprobe failed): %s", video_path)
+            return
+        w, h = wh
+        frame_bytes = w * h * 3
+        cmd = [
+            ffmpeg_bin,
+            "-nostdin",
+            "-v",
+            "error",
+            "-err_detect",
+            "ignore_err",
+            "-an",  # Disable audio completely (prevents mp3float heap crash!)
+            "-sn",  # Disable subtitles
+            "-dn",  # Disable data streams
+            "-i",
+            str(video_path),
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "bgr24",
+            "-",
+        ]
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=frame_bytes * 2,
+        )
+        try:
+            assert proc.stdout is not None
+            while True:
+                buf = _read_exact(proc.stdout, frame_bytes)
+                if len(buf) < frame_bytes:
+                    break
+                frame = np.frombuffer(buf, dtype=np.uint8).reshape((h, w, 3)).copy()
+                yield frame
+        finally:
+            try:
+                if proc.stdout is not None:
+                    proc.stdout.close()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+        return
+
+    # Fallback when ffmpeg/ffprobe are not installed
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        logger.warning("Cannot open video: %s", video_path)
+        return
+    try:
+        while True:
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                break
+            yield frame
+    finally:
+        cap.release()
+
+
 def extract_video_raw52(
     video_path: str | Path,
     pose_model: Any,
     imgsz: int = 640,
     det_conf: float = 0.20,
     device: str = "auto",
+    frame_stride: int = 1,
+    batch_size: int = 16,
 ) -> np.ndarray:
-    """Run YOLOv11-Pose frame-by-frame on a video file and return `(T, 52)` raw vectors."""
-    cap = cv2.VideoCapture(str(video_path))
-    if not cap.isOpened():
-        logger.warning("Cannot open video: %s", video_path)
-        return np.zeros((0, RAW_DIM), dtype=np.float32)
-
+    """
+    Run batched YOLOv11-Pose on a video file via isolated `ffmpeg -an` decoding and
+    return `(T, 52)` raw vectors. When `frame_stride > 1`, runs pose only on frames
+    `f_idx % frame_stride == 0` (2x faster while preserving exact `[::frame_stride]`
+    label alignment in `slice_sequence_to_windows`).
+    """
+    vpath = Path(video_path)
     dev_str = str(resolve_device(device))
-    frames_out: list[np.ndarray] = []
-    try:
-        while True:
-            ok, frame = cap.read()
-            if not ok or frame is None:
-                break
-            res = pose_model.predict(
-                source=frame, imgsz=imgsz, conf=det_conf, device=dev_str, verbose=False
-            )
-            kpts = _select_primary_person_kpts(res[0] if res else None)
-            frames_out.append(normalize_frame(kpts))
-    finally:
-        cap.release()
+    stride = max(1, int(frame_stride))
+    bs = max(1, int(batch_size))
 
-    if not frames_out:
+    sampled_indices: list[int] = []
+    sampled_raws: list[np.ndarray] = []
+    batch_frames: list[np.ndarray] = []
+    batch_indices: list[int] = []
+    total_frames = 0
+
+    def _flush_batch() -> None:
+        if not batch_frames:
+            return
+        results = pose_model.predict(
+            source=batch_frames, imgsz=imgsz, conf=det_conf, device=dev_str, verbose=False
+        )
+        for idx_f, res in zip(batch_indices, results):
+            kpts = _select_primary_person_kpts(res)
+            sampled_indices.append(idx_f)
+            sampled_raws.append(normalize_frame(kpts))
+        batch_frames.clear()
+        batch_indices.clear()
+
+    for f_idx, frame in enumerate(_iter_video_frames_safe(vpath)):
+        total_frames = f_idx + 1
+        if f_idx % stride != 0:
+            continue
+        batch_frames.append(frame)
+        batch_indices.append(f_idx)
+        if len(batch_frames) >= bs:
+            _flush_batch()
+    _flush_batch()
+
+    if total_frames == 0 or not sampled_raws:
         return np.zeros((0, RAW_DIM), dtype=np.float32)
-    return np.stack(frames_out, axis=0).astype(np.float32)
+
+    out = np.zeros((total_frames, RAW_DIM), dtype=np.float32)
+    for idx_f, raw_vec in zip(sampled_indices, sampled_raws):
+        out[idx_f] = raw_vec
+    return out
 
 
 def extract_image_folder_raw52(
@@ -421,7 +574,17 @@ def extract_le2i_to_npz(
     xs, ys, gs, vs = [], [], [], []
 
     for vpath in tqdm(videos, desc="Extracting Le2i"):
-        raw_frames = extract_video_raw52(vpath, pose_model, imgsz=imgsz, device=dev_str)
+        try:
+            raw_frames = extract_video_raw52(
+                vpath,
+                pose_model,
+                imgsz=imgsz,
+                device=dev_str,
+                frame_stride=frame_stride,
+            )
+        except Exception as exc:
+            logger.warning("[Le2i] Skip unreadable video %s: %s", vpath, exc)
+            continue
         if len(raw_frames) == 0:
             continue
         ann_path = _find_le2i_annotation_for_video(vpath, root)
@@ -576,13 +739,23 @@ def extract_urfd_to_npz(
     xs, ys, gs, vs = [], [], [], []
 
     for seq_key, item_path, is_dir in tqdm(items, desc="Extracting URFD"):
-        if is_dir:
-            raw_frames, frame_nums = extract_image_folder_raw52(
-                item_path, pose_model, imgsz=imgsz, device=dev_str
-            )
-        else:
-            raw_frames = extract_video_raw52(item_path, pose_model, imgsz=imgsz, device=dev_str)
-            frame_nums = list(range(1, len(raw_frames) + 1))
+        try:
+            if is_dir:
+                raw_frames, frame_nums = extract_image_folder_raw52(
+                    item_path, pose_model, imgsz=imgsz, device=dev_str
+                )
+            else:
+                raw_frames = extract_video_raw52(
+                    item_path,
+                    pose_model,
+                    imgsz=imgsz,
+                    device=dev_str,
+                    frame_stride=frame_stride,
+                )
+                frame_nums = list(range(1, len(raw_frames) + 1))
+        except Exception as exc:
+            logger.warning("[URFD] Skip unreadable item %s: %s", item_path, exc)
+            continue
 
         if len(raw_frames) == 0:
             continue
