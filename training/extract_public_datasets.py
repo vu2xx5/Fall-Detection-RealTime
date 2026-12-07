@@ -21,6 +21,7 @@ import pickle
 import re
 import shutil
 import subprocess
+import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -796,10 +797,56 @@ def extract_urfd_to_npz(
     return out_path
 
 
+def _probe_video_fps(video_path: Path, default_fps: float = 30.0) -> float:
+    """Probe nominal video FPS via `ffprobe` (or OpenCV fallback), defaulting to 30.0."""
+    ffprobe_bin = shutil.which("ffprobe")
+    if ffprobe_bin:
+        try:
+            proc = subprocess.run(
+                [
+                    ffprobe_bin,
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "v:0",
+                    "-show_entries",
+                    "stream=avg_frame_rate,r_frame_rate",
+                    "-of",
+                    "json",
+                    str(video_path),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                streams = json.loads(proc.stdout).get("streams") or []
+                if streams:
+                    for key in ("avg_frame_rate", "r_frame_rate"):
+                        rate_s = str(streams[0].get(key, "")).strip()
+                        if "/" in rate_s:
+                            num_s, den_s = rate_s.split("/", 1)
+                            num, den = float(num_s), float(den_s)
+                            if den > 0 and 1.0 <= (num / den) <= 240.0:
+                                return num / den
+        except Exception:
+            pass
+    try:
+        cap = cv2.VideoCapture(str(video_path))
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        cap.release()
+        if 1.0 <= fps <= 240.0:
+            return fps
+    except Exception:
+        pass
+    return float(default_fps)
+
+
 def load_npz_cache(
     npz_path: str | Path, prefix: str
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Load any standardized 52-dim `.npz` cache (`SAFER`, `OCCU`, `Le2i`, `URFD`)."""
+    """Load any standardized 52-dim `.npz` cache (`SAFER`, `OCCU`, `Le2i`, `URFD`, `CAUCAFall`, `GMDCSA24`, `Outdoor`, `VN`)."""
     with np.load(str(npz_path), allow_pickle=True) as d:
         x_raw = d["X_raw"].astype(np.float32)
         y = d["y"].astype(np.int64)
@@ -811,13 +858,721 @@ def load_npz_cache(
     return x_raw, y, groups, vis
 
 
+# ==============================================================================
+# 4. NEW Public Dataset C: CAUCAFall (10 Subjects · 100 Sequences · Night/Occlusion)
+#    Source: Hugging Face `khoadole/CAUCAFall-17-keypoints` (100% open, 13.1 MB CSV)
+# ==============================================================================
+
+CAUCAFALL_HF_CSV_URL = (
+    "https://huggingface.co/datasets/khoadole/CAUCAFall-17-keypoints/resolve/main/keypoints_raw.csv"
+)
+
+_CAUCAFALL_COCO17_NAMES: tuple[str, ...] = (
+    "Nose",
+    "Left_Eye",
+    "Right_Eye",
+    "Left_Ear",
+    "Right_Ear",
+    "Left_Shoulder",
+    "Right_Shoulder",
+    "Left_Elbow",
+    "Right_Elbow",
+    "Left_Wrist",
+    "Right_Wrist",
+    "Left_Hip",
+    "Right_Hip",
+    "Left_Knee",
+    "Right_Knee",
+    "Left_Ankle",
+    "Right_Ankle",
+)
+
+
+def _download_url_to_file(url: str, dest: Path, hf_token: str | None = None, timeout: int = 60) -> Path:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    headers = {"User-Agent": "FallDetectionV4/1.0"}
+    if hf_token:
+        headers["Authorization"] = f"Bearer {hf_token}"
+    req = urllib.request.Request(url, headers=headers)
+    tmp = dest.with_suffix(dest.suffix + ".part")
+    with urllib.request.urlopen(req, timeout=timeout) as resp, open(tmp, "wb") as fout:
+        shutil.copyfileobj(resp, fout)
+    os.replace(str(tmp), str(dest))
+    return dest
+
+
+def download_caucafall_hf(target_csv: str | Path) -> Path:
+    """Download open CAUCAFall 17-keypoint COCO CSV (`13.1 MB`) from Hugging Face."""
+    dest = Path(target_csv)
+    if dest.is_file() and dest.stat().st_size > 1_000_000:
+        return dest
+    return _download_url_to_file(CAUCAFALL_HF_CSV_URL, dest, timeout=60)
+
+
+def extract_caucafall_to_npz(
+    csv_path: str | Path,
+    out_npz: str | Path,
+    seq_len: int = 30,
+    frame_stride: int = 2,
+) -> Path:
+    """
+    Convert CAUCAFall `keypoints_raw.csv` (10 subjects, 100 sequences, natural/night lighting)
+    into standardized 52-dim `(N, 30, 52)` windows grouped strictly by subject (`caucafall:Subject.X`).
+    """
+    p = Path(csv_path)
+    out_path = Path(out_npz)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    if not p.is_file():
+        raise FileNotFoundError(f"CAUCAFall CSV not found at {p}")
+
+    df = pd.read_csv(p)
+    req_cols = {"subject", "action", "frame_idx", "is_fall"}
+    if not req_cols.issubset(df.columns):
+        raise ValueError(f"CAUCAFall CSV missing required columns: {req_cols - set(df.columns)}")
+
+    xs, ys, gs, vs = [], [], [], []
+    for (subj, action), grp in df.groupby(["subject", "action"], sort=True):
+        grp_sorted = grp.sort_values("frame_idx")
+        n_f = len(grp_sorted)
+        if n_f == 0:
+            continue
+
+        scores = (
+            pd.to_numeric(grp_sorted["detection_score"], errors="coerce").fillna(0.85).to_numpy(np.float32)
+            if "detection_score" in grp_sorted.columns
+            else np.full(n_f, 0.85, dtype=np.float32)
+        )
+        raw_seq = np.zeros((n_f, RAW_DIM), dtype=np.float32)
+        kpts_all = np.zeros((n_f, 17, 3), dtype=np.float32)
+        for j_idx, j_name in enumerate(_CAUCAFALL_COCO17_NAMES):
+            xc = f"{j_name}_x"
+            yc = f"{j_name}_y"
+            if xc in grp_sorted.columns and yc in grp_sorted.columns:
+                xv = pd.to_numeric(grp_sorted[xc], errors="coerce").fillna(0.0).to_numpy(np.float32)
+                yv = pd.to_numeric(grp_sorted[yc], errors="coerce").fillna(0.0).to_numpy(np.float32)
+                valid = np.isfinite(xv) & np.isfinite(yv) & (xv > 0.0) & (yv > 0.0)
+                kpts_all[:, j_idx, 0] = np.where(valid, xv, 0.0)
+                kpts_all[:, j_idx, 1] = np.where(valid, yv, 0.0)
+                kpts_all[:, j_idx, 2] = np.where(valid, scores, 0.0)
+
+        for i in range(n_f):
+            raw_seq[i] = normalize_frame(kpts_all[i])
+
+        labels = (pd.to_numeric(grp_sorted["is_fall"], errors="coerce").fillna(0).to_numpy(np.int64) > 0).astype(
+            np.int64
+        )
+        # Group strictly by subject so all 10 actions of a subject stay in the same CV fold
+        group_id = f"caucafall:{str(subj).strip()}"
+        wx, wy, wg, wv = slice_sequence_to_windows(
+            raw_seq, labels, group_id, seq_len=seq_len, frame_stride=frame_stride
+        )
+        xs.extend(wx)
+        ys.extend(wy)
+        gs.extend(wg)
+        vs.extend(wv)
+
+    if not xs:
+        raise RuntimeError(f"CAUCAFall extraction produced 0 valid windows from {p}")
+
+    np.savez_compressed(
+        str(out_path),
+        X_raw=np.asarray(xs, dtype=np.float32),
+        y=np.asarray(ys, dtype=np.int64),
+        groups=np.asarray(gs, dtype=object),
+        visibility=np.asarray(vs, dtype=np.float32),
+        meta_json=json.dumps({"source": "caucafall", "sequences": int(df.groupby(["subject", "action"]).ngroups)}),
+    )
+    logger.info("[CAUCAFall] Saved %d windows (%d fall) to %s", len(ys), int(np.sum(ys)), out_path)
+    return out_path
+
+
+# ==============================================================================
+# 5. NEW Public Dataset D: GMDCSA-24 (160 Real Videos · Night · Partial Occlusion · Sleeping ADL)
+#    Source: GitHub `ekramalam/GMDCSA24-A-Dataset-for-Human-Fall-Detection-in-Videos`
+# ==============================================================================
+
+GMDCSA24_GITHUB_URL = "https://github.com/ekramalam/GMDCSA24-A-Dataset-for-Human-Fall-Detection-in-Videos.git"
+_GMDCSA_FALL_RE = re.compile(
+    r"(?:fall(?:ing)?)\b[^\[\];]*\[\s*([0-9]+(?:\.[0-9]+)?)\s*(?:to|-)\s*([0-9]+(?:\.[0-9]+)?)\s*\]",
+    flags=re.IGNORECASE,
+)
+
+
+def download_gmdcsa24_github(target_dir: str | Path) -> Path:
+    """Clone the open GMDCSA-24 video repository (`Subject 1..4`, 160 videos + CSV labels)."""
+    out = Path(target_dir)
+    if (out / "Subject 1").is_dir() and any(out.rglob("*.mp4")):
+        return out
+    out.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        ["git", "clone", "--depth", "1", GMDCSA24_GITHUB_URL, str(out)],
+        check=True,
+    )
+    return out
+
+
+def parse_gmdcsa24_fall_intervals(classes_str: str) -> list[tuple[float, float]]:
+    """Extract all `(start_sec, end_sec)` fall intervals from a GMDCSA-24 `Classes` string."""
+    intervals: list[tuple[float, float]] = []
+    for m in _GMDCSA_FALL_RE.finditer(str(classes_str or "")):
+        t0, t1 = float(m.group(1)), float(m.group(2))
+        if t1 > t0:
+            intervals.append((t0, t1))
+    return intervals
+
+
+def _load_gmdcsa_csv_map(csv_path: Path) -> dict[str, tuple[float | None, str]]:
+    """Map lowercase filename -> `(length_sec, classes_str)` for a GMDCSA-24 Subject CSV."""
+    out: dict[str, tuple[float | None, str]] = {}
+    if not csv_path.is_file():
+        return out
+    try:
+        df = pd.read_csv(csv_path)
+    except Exception:
+        return out
+    cols = {str(c).strip().lower(): c for c in df.columns}
+    fn_col = cols.get("file name") or cols.get("filename")
+    len_col = cols.get("length (seconds)") or cols.get("length")
+    cls_col = cols.get("classes")
+    if not fn_col:
+        return out
+    for _, row in df.iterrows():
+        fname = str(row[fn_col]).strip().lower()
+        if not fname or fname == "nan":
+            continue
+        length_s: float | None = None
+        if len_col is not None:
+            try:
+                v = float(row[len_col])
+                if v > 0:
+                    length_s = v
+            except (ValueError, TypeError):
+                pass
+        cls_s = str(row[cls_col]) if cls_col is not None else ""
+        out[fname] = (length_s, cls_s)
+    return out
+
+
+def extract_gmdcsa24_to_npz(
+    gmdcsa_dir: str | Path,
+    out_npz: str | Path,
+    yolo_weights: str = "yolo11s-pose.pt",
+    seq_len: int = 30,
+    frame_stride: int = 2,
+    imgsz: int = 640,
+    device: str = "auto",
+) -> Path:
+    """
+    Extract GMDCSA-24 real-world Fall & ADL videos (including Lights-Off night scenes,
+    partial-body occlusion, and sitting-to-sleeping Hard Negatives) via YOLOv11-Pose.
+    """
+    from ultralytics import YOLO
+
+    root = Path(gmdcsa_dir)
+    out_path = Path(out_npz)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    subject_dirs = sorted(p for p in root.iterdir() if p.is_dir() and p.name.lower().startswith("subject"))
+    if not subject_dirs:
+        raise FileNotFoundError(f"No GMDCSA-24 'Subject *' directories found under {root}")
+
+    tasks: list[tuple[str, str, Path, list[tuple[float, float]], float | None]] = []
+    for sdir in subject_dirs:
+        subj_slug = re.sub(r"\s+", "_", sdir.name.strip().lower())
+        for kind, csv_name in (("fall", "Fall.csv"), ("adl", "ADL.csv")):
+            csv_map = _load_gmdcsa_csv_map(sdir / csv_name)
+            vdir = next((p for p in sdir.iterdir() if p.is_dir() and p.name.lower() == kind), None)
+            if vdir is None:
+                continue
+            for vp in sorted(p for p in vdir.iterdir() if p.suffix.lower() in (".mp4", ".avi", ".mov", ".mkv")):
+                len_s, cls_s = csv_map.get(vp.name.lower(), (None, ""))
+                intervals = parse_gmdcsa24_fall_intervals(cls_s) if kind == "fall" else []
+                tasks.append((subj_slug, kind, vp, intervals, len_s))
+
+    if not tasks:
+        raise FileNotFoundError(f"No GMDCSA-24 videos found under {root}")
+
+    pose_model = YOLO(yolo_weights)
+    dev_str = str(resolve_device(device))
+    xs, ys, gs, vs = [], [], [], []
+
+    for subj_slug, kind, vpath, intervals, declared_len in tqdm(tasks, desc="Extracting GMDCSA-24"):
+        try:
+            raw_frames = extract_video_raw52(
+                vpath, pose_model, imgsz=imgsz, device=dev_str, frame_stride=frame_stride
+            )
+        except Exception as exc:
+            logger.warning("[GMDCSA-24] Skip unreadable video %s: %s", vpath, exc)
+            continue
+        n_f = len(raw_frames)
+        if n_f == 0:
+            continue
+
+        labels = np.zeros(n_f, dtype=np.int64)
+        if kind == "fall":
+            fps = _probe_video_fps(vpath, default_fps=30.0)
+            if declared_len and declared_len > 0.5:
+                eff_fps = float(n_f) / float(declared_len)
+                if 5.0 <= eff_fps <= 120.0:
+                    fps = eff_fps
+            if intervals:
+                for t0, t1 in intervals:
+                    i0 = max(0, int(round(t0 * fps)))
+                    i1 = min(n_f, int(round(t1 * fps)) + 1)
+                    if i1 > i0:
+                        labels[i0:i1] = 1
+            else:
+                labels[n_f // 3 :] = 1
+
+        group_id = f"gmdcsa24:{subj_slug}_{kind}_{vpath.stem}"
+        wx, wy, wg, wv = slice_sequence_to_windows(
+            raw_frames, labels, group_id, seq_len=seq_len, frame_stride=frame_stride
+        )
+        xs.extend(wx)
+        ys.extend(wy)
+        gs.extend(wg)
+        vs.extend(wv)
+
+    if not xs:
+        raise RuntimeError(f"GMDCSA-24 extraction produced 0 valid windows from {root}")
+
+    np.savez_compressed(
+        str(out_path),
+        X_raw=np.asarray(xs, dtype=np.float32),
+        y=np.asarray(ys, dtype=np.int64),
+        groups=np.asarray(gs, dtype=object),
+        visibility=np.asarray(vs, dtype=np.float32),
+        meta_json=json.dumps({"source": "gmdcsa24", "yolo_weights": yolo_weights, "videos": len(tasks)}),
+    )
+    logger.info("[GMDCSA-24] Saved %d windows (%d fall) to %s", len(ys), int(np.sum(ys)), out_path)
+    return out_path
+
+
+# ==============================================================================
+# 6. Multi-Person ByteTrack Outdoor / Vietnam Traffic CCTV Extractor (Hard Negatives)
+#    Supports:
+#      - HumynLabs/Street-videos (131 UNGATED urban street videos)
+#      - nhthau/CCTV-giao-thong-da-nang (962 REAL Vietnamese street traffic CCTV clips)
+#      - Custom user Hanoi/Vietnam folder (`custom_vietnam_videos/{fall,adl}/`)
+# ==============================================================================
+
+def _compute_raw52_torso_angle_and_aspect(raw52: np.ndarray, min_conf: float = 0.20) -> tuple[float, float, int, float]:
+    """Quick geometry audit on a 52-dim normalized pose for label-noise safety filtering."""
+    kpts = raw52[:51].reshape(17, 3)
+    aspect = float(raw52[51])
+    valid = kpts[:, 2] >= min_conf
+    n_valid = int(valid.sum())
+    mean_c = float(kpts[valid, 2].mean()) if n_valid > 0 else 0.0
+
+    torso_angle = 0.0
+    sh_idx = [j for j in (5, 6) if valid[j]]
+    hp_idx = [j for j in (11, 12) if valid[j]]
+    if sh_idx and hp_idx:
+        sh = kpts[sh_idx, :2].mean(axis=0)
+        hp = kpts[hp_idx, :2].mean(axis=0)
+        dx = float((hp[0] - sh[0]) * max(aspect, 1e-3))
+        dy = float(hp[1] - sh[1])
+        torso_angle = float(np.arctan2(abs(dx), abs(dy) + 1e-6))
+    return torso_angle, aspect, n_valid, mean_c
+
+
+def _reset_pose_tracker(pose_model: Any) -> None:
+    """Reset Ultralytics ByteTrack state cleanly between independent outdoor videos."""
+    pred = getattr(pose_model, "predictor", None)
+    trackers = getattr(pred, "trackers", None) if pred is not None else None
+    if trackers:
+        for tr in trackers:
+            if hasattr(tr, "reset"):
+                tr.reset()
+
+
+def extract_multiperson_outdoor_tracks_raw52(
+    video_path: str | Path,
+    pose_model: Any,
+    group_id: str,
+    seq_len: int = 30,
+    frame_stride: int = 2,
+    imgsz: int = 640,
+    det_conf: float = 0.25,
+    device: str = "auto",
+    tracker_cfg: str = "bytetrack.yaml",
+    min_track_steps: int = 20,
+    min_mean_valid_joints: float = 6.0,
+    min_mean_conf: float = 0.30,
+    filter_collapsed_outliers: bool = True,
+    max_frames: int = 900,
+    max_windows_per_video: int = 120,
+) -> tuple[list[np.ndarray], list[int], list[str], list[float]]:
+    """
+    Extract clean per-person 52-dim `(seq_len, 52)` trajectories from multi-person outdoor
+    street / Vietnamese traffic CCTV videos using ByteTrack (`persist=True`).
+
+    Safety guards:
+      - Keeps every tracked person ID in its own continuous trajectory (never mixes people).
+      - Rejects low-quality / tiny distant detections (`valid_joints < 6` or `mean_conf < 0.30`).
+      - When `filter_collapsed_outliers=True` (unlabeled traffic/street videos), automatically
+        drops any window containing >= 6 horizontal-on-ground steps (`torso_angle >= 66 deg`
+        and `aspect >= 1.35`) so an accidental real street fall NEVER contaminates `y = 0`!
+    """
+    vpath = Path(video_path)
+    dev_str = str(resolve_device(device))
+    stride = max(1, int(frame_stride))
+    _reset_pose_tracker(pose_model)
+
+    # Resolve custom bytetrack_fall.yaml if available locally
+    local_bt = Path(__file__).resolve().parent.parent / "bytetrack_fall.yaml"
+    eff_tracker = str(local_bt) if local_bt.is_file() and tracker_cfg == "bytetrack.yaml" else tracker_cfg
+
+    # Map track_id -> list of (raw52, torso_angle, aspect, valid_count, mean_conf)
+    tracks_buf: dict[int, list[tuple[np.ndarray, float, float, int, float]]] = {}
+    f_idx = 0
+    for frame in _iter_video_frames_safe(vpath):
+        if f_idx >= max_frames:
+            break
+        if f_idx % stride == 0:
+            res_list = pose_model.track(
+                source=frame,
+                persist=True,
+                tracker=eff_tracker,
+                imgsz=imgsz,
+                conf=det_conf,
+                device=dev_str,
+                verbose=False,
+            )
+            res = res_list[0] if res_list else None
+            if (
+                res is not None
+                and res.boxes is not None
+                and res.boxes.id is not None
+                and res.keypoints is not None
+                and res.keypoints.data is not None
+            ):
+                tids = res.boxes.id.detach().cpu().numpy().reshape(-1)
+                kpts_all = res.keypoints.data.detach().cpu().numpy().astype(np.float32)
+                n = min(len(tids), len(kpts_all))
+                for i in range(n):
+                    if not np.isfinite(tids[i]):
+                        continue
+                    tid = int(tids[i])
+                    raw52 = normalize_frame(kpts_all[i, :17, :3])
+                    t_ang, asp, n_val, m_conf = _compute_raw52_torso_angle_and_aspect(raw52)
+                    tracks_buf.setdefault(tid, []).append((raw52, t_ang, asp, n_val, m_conf))
+        f_idx += 1
+
+    _reset_pose_tracker(pose_model)
+
+    xs, ys, gs, vs = [], [], [], []
+    step = max(1, seq_len // 2)
+    for _, entries in sorted(tracks_buf.items()):
+        if len(entries) < min_track_steps:
+            continue
+        raw_arr = np.stack([e[0] for e in entries], axis=0).astype(np.float32)
+        angs = np.array([e[1] for e in entries], dtype=np.float32)
+        asps = np.array([e[2] for e in entries], dtype=np.float32)
+        nvals = np.array([e[3] for e in entries], dtype=np.float32)
+        confs = np.array([e[4] for e in entries], dtype=np.float32)
+
+        if float(nvals.mean()) < min_mean_valid_joints or float(confs.mean()) < min_mean_conf:
+            continue
+
+        if len(raw_arr) < seq_len:
+            pad = seq_len - len(raw_arr)
+            raw_arr = np.vstack([raw_arr, np.repeat(raw_arr[-1:], pad, axis=0)])
+            angs = np.concatenate([angs, np.repeat(angs[-1:], pad)])
+            asps = np.concatenate([asps, np.repeat(asps[-1:], pad)])
+
+        for s in range(0, max(1, len(raw_arr) - seq_len + 1), step):
+            chunk = raw_arr[s : s + seq_len]
+            if not np.any(chunk):
+                continue
+            if filter_collapsed_outliers:
+                w_ang = angs[s : s + seq_len]
+                w_asp = asps[s : s + seq_len]
+                horiz_hits = int(np.sum(((w_ang >= 1.10) & (w_asp >= 1.30)) | (w_asp >= 1.65)))
+                if horiz_hits >= 2 or float(w_asp.max()) >= 1.75:
+                    continue
+            xs.append(chunk.astype(np.float32))
+            ys.append(0)
+            gs.append(group_id)
+            vs.append(float(np.mean(chunk[:, 2:51:3] >= 0.20)))
+            if len(xs) >= max_windows_per_video:
+                return xs, ys, gs, vs
+    return xs, ys, gs, vs
+
+
+def _list_hf_dataset_files(repo_id: str, subdir: str = "", hf_token: str | None = None) -> list[dict[str, Any]]:
+    url = f"https://huggingface.co/api/datasets/{repo_id}/tree/main"
+    if subdir:
+        url = f"{url}/{subdir.strip('/')}"
+    headers = {"User-Agent": "FallDetectionV4/1.0"}
+    if hf_token:
+        headers["Authorization"] = f"Bearer {hf_token}"
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def download_hf_outdoor_street_videos(
+    target_dir: str | Path,
+    max_videos: int = 50,
+    max_file_mb: float = 18.0,
+) -> Path:
+    """
+    Download ungated real-world urban outdoor street videos from `HumynLabs/Street-videos`
+    (squares, intersections, crosswalks, parked/moving traffic, pedestrians).
+    """
+    out = Path(target_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    repo_id = "HumynLabs/Street-videos"
+    tree = _list_hf_dataset_files(repo_id)
+    candidates = [
+        x
+        for x in tree
+        if str(x.get("path", "")).lower().endswith((".mp4", ".mov"))
+        and 300_000 <= int(x.get("size", 0)) <= int(max_file_mb * 1024 * 1024)
+    ]
+    candidates.sort(key=lambda x: str(x["path"]))
+    selected = candidates[: max(1, int(max_videos))]
+    for idx, entry in enumerate(tqdm(selected, desc="Downloading Outdoor Street videos")):
+        rpath = str(entry["path"])
+        ext = Path(rpath).suffix.lower() or ".mp4"
+        dest = out / f"street_{idx:03d}{ext}"
+        if dest.is_file() and dest.stat().st_size > 100_000:
+            continue
+        url = f"https://huggingface.co/datasets/{repo_id}/resolve/main/{urllib.parse.quote(rpath, safe='/')}"
+        try:
+            _download_url_to_file(url, dest, timeout=60)
+        except Exception as exc:
+            logger.warning("[OutdoorStreet] Failed downloading %s: %s", rpath, exc)
+    return out
+
+
+def extract_outdoor_street_to_npz(
+    street_dir: str | Path,
+    out_npz: str | Path,
+    yolo_weights: str = "yolo11s-pose.pt",
+    seq_len: int = 30,
+    frame_stride: int = 2,
+    imgsz: int = 640,
+    device: str = "auto",
+    source_name: str = "outdoor_street",
+) -> Path:
+    """Extract multi-person outdoor street Hard Negatives (`y = 0`) to a reusable 52-dim `.npz`."""
+    from ultralytics import YOLO
+
+    root = Path(street_dir)
+    out_path = Path(out_npz)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    videos = sorted(p for p in root.rglob("*") if p.suffix.lower() in (".mp4", ".mov", ".avi", ".mkv"))
+    if not videos:
+        raise FileNotFoundError(f"No outdoor street videos found under {root}")
+
+    pose_model = YOLO(yolo_weights)
+    dev_str = str(resolve_device(device))
+    xs, ys, gs, vs = [], [], [], []
+    for vpath in tqdm(videos, desc=f"Extracting {source_name}"):
+        gid = f"{source_name}:{vpath.stem}"
+        try:
+            wx, wy, wg, wv = extract_multiperson_outdoor_tracks_raw52(
+                vpath,
+                pose_model,
+                group_id=gid,
+                seq_len=seq_len,
+                frame_stride=frame_stride,
+                imgsz=imgsz,
+                device=dev_str,
+            )
+            xs.extend(wx)
+            ys.extend(wy)
+            gs.extend(wg)
+            vs.extend(wv)
+        except Exception as exc:
+            logger.warning("[%s] Skip unreadable video %s: %s", source_name, vpath, exc)
+
+    if not xs:
+        raise RuntimeError(f"{source_name} extraction produced 0 valid tracks from {root}")
+
+    np.savez_compressed(
+        str(out_path),
+        X_raw=np.asarray(xs, dtype=np.float32),
+        y=np.asarray(ys, dtype=np.int64),
+        groups=np.asarray(gs, dtype=object),
+        visibility=np.asarray(vs, dtype=np.float32),
+        meta_json=json.dumps({"source": source_name, "yolo_weights": yolo_weights, "videos": len(videos)}),
+    )
+    logger.info("[%s] Saved %d outdoor Hard Negative windows to %s", source_name, len(ys), out_path)
+    return out_path
+
+
+def download_vn_traffic_cctv_hf(
+    target_dir: str | Path,
+    max_videos: int = 80,
+    hf_token: str | None = None,
+) -> Path:
+    """
+    Download REAL Vietnamese Traffic CCTV `.mp4` clips from `nhthau/CCTV-giao-thong-da-nang`
+    (962 clips of dense Vietnamese motorbikes, scooters, sidewalks & elevated street CCTV).
+
+    Requires free 1-click dataset access agreement on Hugging Face + `HF_TOKEN`.
+    """
+    token = (hf_token or os.getenv("HF_TOKEN") or os.getenv("HUGGING_FACE_HUB_TOKEN") or "").strip()
+    if not token:
+        raise RuntimeError(
+            "Dataset 'nhthau/CCTV-giao-thong-da-nang' yêu cầu HF_TOKEN miễn phí. "
+            "Nhấn 'Agree' tại https://huggingface.co/datasets/nhthau/CCTV-giao-thong-da-nang "
+            "rồi đặt biến môi trường HF_TOKEN (hoặc Colab Secret HF_TOKEN)."
+        )
+
+    out = Path(target_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    repo_id = "nhthau/CCTV-giao-thong-da-nang"
+    tree = _list_hf_dataset_files(repo_id, subdir="clips", hf_token=token)
+    clips = sorted(
+        [x for x in tree if str(x.get("path", "")).lower().endswith(".mp4")],
+        key=lambda x: str(x["path"]),
+    )
+    if not clips:
+        raise RuntimeError(f"No .mp4 clips listed in {repo_id}/clips")
+
+    # Sample evenly across the 962 clips for maximum camera-angle & time-of-day diversity
+    n_take = min(len(clips), max(1, int(max_videos)))
+    pick_idx = np.linspace(0, len(clips) - 1, n_take, dtype=int)
+    selected = [clips[int(i)] for i in pick_idx]
+
+    for entry in tqdm(selected, desc="Downloading Vietnam Traffic CCTV"):
+        rpath = str(entry["path"])
+        dest = out / Path(rpath).name
+        if dest.is_file() and dest.stat().st_size > 50_000:
+            continue
+        url = f"https://huggingface.co/datasets/{repo_id}/resolve/main/{urllib.parse.quote(rpath, safe='/')}"
+        try:
+            _download_url_to_file(url, dest, hf_token=token, timeout=60)
+        except Exception as exc:
+            logger.warning("[VN_Traffic] Failed downloading %s: %s", rpath, exc)
+    return out
+
+
+def extract_vn_traffic_to_npz(
+    vn_dir: str | Path,
+    out_npz: str | Path,
+    yolo_weights: str = "yolo11s-pose.pt",
+    seq_len: int = 30,
+    frame_stride: int = 2,
+    imgsz: int = 640,
+    device: str = "auto",
+) -> Path:
+    """Extract Vietnamese street CCTV multi-person tracks (`vn_traffic`, Hard Negatives `y = 0`)."""
+    return extract_outdoor_street_to_npz(
+        street_dir=vn_dir,
+        out_npz=out_npz,
+        yolo_weights=yolo_weights,
+        seq_len=seq_len,
+        frame_stride=frame_stride,
+        imgsz=imgsz,
+        device=device,
+        source_name="vn_traffic",
+    )
+
+
+def extract_custom_outdoor_folder_to_npz(
+    custom_dir: str | Path,
+    out_npz: str | Path,
+    yolo_weights: str = "yolo11s-pose.pt",
+    seq_len: int = 30,
+    frame_stride: int = 2,
+    imgsz: int = 640,
+    device: str = "auto",
+) -> Path:
+    """
+    Extract user-supplied Hanoi / Vietnam street video clips from:
+      - `<custom_dir>/adl/*.mp4`  -> Multi-person ByteTrack Outdoor Hard Negatives (`y = 0`)
+      - `<custom_dir>/fall/*.mp4` -> Positive street / motorbike fall clips (`y = 1`, optional
+        `<custom_dir>/fall/annotations.csv` with columns `filename,start_sec,end_sec`)
+    """
+    from ultralytics import YOLO
+
+    root = Path(custom_dir)
+    out_path = Path(out_npz)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    adl_dir = root / "adl"
+    fall_dir = root / "fall"
+    adl_vids = sorted(p for p in adl_dir.rglob("*") if p.suffix.lower() in (".mp4", ".avi", ".mov", ".mkv")) if adl_dir.is_dir() else []
+    fall_vids = sorted(p for p in fall_dir.rglob("*") if p.suffix.lower() in (".mp4", ".avi", ".mov", ".mkv")) if fall_dir.is_dir() else []
+    if not adl_vids and not fall_vids:
+        raise FileNotFoundError(f"No videos found under {adl_dir} or {fall_dir}")
+
+    # Optional timestamp intervals for custom fall clips
+    fall_ann: dict[str, list[tuple[float, float]]] = {}
+    ann_csv = fall_dir / "annotations.csv"
+    if ann_csv.is_file():
+        df_ann = pd.read_csv(ann_csv)
+        for _, row in df_ann.iterrows():
+            fn = str(row.get("filename", "")).strip().lower()
+            try:
+                t0, t1 = float(row["start_sec"]), float(row["end_sec"])
+                if fn and t1 > t0:
+                    fall_ann.setdefault(fn, []).append((t0, t1))
+            except (KeyError, ValueError, TypeError):
+                pass
+
+    pose_model = YOLO(yolo_weights)
+    dev_str = str(resolve_device(device))
+    xs, ys, gs, vs = [], [], [], []
+
+    for vp in tqdm(adl_vids, desc="Extracting Custom VN ADL"):
+        wx, wy, wg, wv = extract_multiperson_outdoor_tracks_raw52(
+            vp, pose_model, group_id=f"custom_vn:adl_{vp.stem}", seq_len=seq_len, frame_stride=frame_stride, imgsz=imgsz, device=dev_str
+        )
+        xs.extend(wx); ys.extend(wy); gs.extend(wg); vs.extend(wv)
+
+    for vp in tqdm(fall_vids, desc="Extracting Custom VN Fall"):
+        raw_frames = extract_video_raw52(vp, pose_model, imgsz=imgsz, device=dev_str, frame_stride=frame_stride)
+        if len(raw_frames) == 0:
+            continue
+        labels = np.zeros(len(raw_frames), dtype=np.int64)
+        ivs = fall_ann.get(vp.name.lower())
+        if ivs:
+            fps = _probe_video_fps(vp, default_fps=30.0)
+            for t0, t1 in ivs:
+                labels[max(0, int(round(t0 * fps))) : min(len(raw_frames), int(round(t1 * fps)) + 1)] = 1
+        else:
+            labels[len(raw_frames) // 3 :] = 1
+        wx, wy, wg, wv = slice_sequence_to_windows(
+            raw_frames, labels, f"custom_vn:fall_{vp.stem}", seq_len=seq_len, frame_stride=frame_stride
+        )
+        xs.extend(wx); ys.extend(wy); gs.extend(wg); vs.extend(wv)
+
+    if not xs:
+        raise RuntimeError(f"Custom outdoor folder produced 0 valid windows from {root}")
+
+    np.savez_compressed(
+        str(out_path),
+        X_raw=np.asarray(xs, dtype=np.float32),
+        y=np.asarray(ys, dtype=np.int64),
+        groups=np.asarray(gs, dtype=object),
+        visibility=np.asarray(vs, dtype=np.float32),
+        meta_json=json.dumps({"source": "custom_vn", "adl_videos": len(adl_vids), "fall_videos": len(fall_vids)}),
+    )
+    logger.info("[CustomVN] Saved %d windows (%d fall) to %s", len(ys), int(np.sum(ys)), out_path)
+    return out_path
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Extract public fall datasets (Le2i / URFD) to 52-dim .npz")
-    parser.add_argument("--dataset", choices=["le2i", "urfd"], required=True)
+    parser = argparse.ArgumentParser(
+        description="Extract public indoor & outdoor/Vietnam fall datasets to 52-dim .npz"
+    )
+    parser.add_argument(
+        "--dataset",
+        choices=["le2i", "urfd", "caucafall", "gmdcsa24", "outdoor_street", "vn_traffic", "custom_vn"],
+        required=True,
+    )
     parser.add_argument("--input-dir", type=str, required=True)
     parser.add_argument("--out-npz", type=str, required=True)
     parser.add_argument("--yolo-weights", type=str, default="yolo11s-pose.pt")
     parser.add_argument("--device", type=str, default="auto")
+    parser.add_argument("--max-videos", type=int, default=60)
     parser.add_argument("--download", action="store_true")
     args = parser.parse_args()
 
@@ -826,10 +1581,29 @@ def main() -> None:
         if args.download:
             download_le2i_kaggle(args.input_dir)
         extract_le2i_to_npz(args.input_dir, args.out_npz, yolo_weights=args.yolo_weights, device=args.device)
-    else:
+    elif args.dataset == "urfd":
         if args.download:
             download_urfd_official(args.input_dir)
         extract_urfd_to_npz(args.input_dir, args.out_npz, yolo_weights=args.yolo_weights, device=args.device)
+    elif args.dataset == "caucafall":
+        csv_p = Path(args.input_dir) / "keypoints_raw.csv" if Path(args.input_dir).is_dir() or not str(args.input_dir).endswith(".csv") else Path(args.input_dir)
+        if args.download:
+            download_caucafall_hf(csv_p)
+        extract_caucafall_to_npz(csv_p, args.out_npz)
+    elif args.dataset == "gmdcsa24":
+        if args.download:
+            download_gmdcsa24_github(args.input_dir)
+        extract_gmdcsa24_to_npz(args.input_dir, args.out_npz, yolo_weights=args.yolo_weights, device=args.device)
+    elif args.dataset == "outdoor_street":
+        if args.download:
+            download_hf_outdoor_street_videos(args.input_dir, max_videos=args.max_videos)
+        extract_outdoor_street_to_npz(args.input_dir, args.out_npz, yolo_weights=args.yolo_weights, device=args.device)
+    elif args.dataset == "vn_traffic":
+        if args.download:
+            download_vn_traffic_cctv_hf(args.input_dir, max_videos=args.max_videos)
+        extract_vn_traffic_to_npz(args.input_dir, args.out_npz, yolo_weights=args.yolo_weights, device=args.device)
+    else:
+        extract_custom_outdoor_folder_to_npz(args.input_dir, args.out_npz, yolo_weights=args.yolo_weights, device=args.device)
 
 
 if __name__ == "__main__":

@@ -116,11 +116,16 @@ class TrainConfig:
     # Normalized dynamically across whichever datasets are present in training
     source_target_weights: dict[str, float] = field(
         default_factory=lambda: {
-            "safer": 0.38,
-            "kaggle": 0.18,
-            "le2i": 0.20,
-            "occu": 0.14,
-            "urfd": 0.10,
+            "safer": 0.26,
+            "kaggle": 0.13,
+            "le2i": 0.13,
+            "occu": 0.10,
+            "urfd": 0.07,
+            "caucafall": 0.09,
+            "gmdcsa24": 0.09,
+            "outdoor_street": 0.06,
+            "vn_traffic": 0.07,
+            "custom_vn": 0.08,
         }
     )
 

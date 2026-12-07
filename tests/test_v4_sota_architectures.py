@@ -410,3 +410,146 @@ def test_multi_architecture_benchmark_hetero_ensemble_onnx_and_shap(tmp_path: Pa
     )
     assert Path(expl_summary["figures"]["feature_groups"]).is_file()
     assert Path(expl_summary["figures"]["coco17_joints"]).is_file()
+
+
+def test_caucafall_and_gmdcsa24_extractors_and_parsers(tmp_path: Path) -> None:
+    import pandas as pd
+    from conftest import ROOT_DIR, build_real_pixel_video
+    from training.extract_public_datasets import (
+        _CAUCAFALL_COCO17_NAMES,
+        extract_caucafall_to_npz,
+        extract_gmdcsa24_to_npz,
+        load_npz_cache,
+        parse_gmdcsa24_fall_intervals,
+    )
+
+    # 1. CAUCAFall 17-keypoint CSV extractor
+    rows = []
+    for subj in ("Subject.1", "Subject.2"):
+        for action, is_f_seq in (("Fall backwards", True), ("Walk", False)):
+            for f_i in range(1, 70):
+                k = make_pose(tilt_deg=85.0 * min(max(f_i - 25, 0) / 12.0, 1.0) if is_f_seq else 0.0)
+                rec = {
+                    "subject": subj,
+                    "action": action,
+                    "action_id": 0,
+                    "frame_idx": f_i,
+                    "frame_name": f"f{f_i:04d}.png",
+                    "detection_score": 0.91,
+                    "img_width": 720,
+                    "img_height": 480,
+                    "is_fall": 1 if (is_f_seq and f_i >= 28) else 0,
+                }
+                for j_i, j_name in enumerate(_CAUCAFALL_COCO17_NAMES):
+                    rec[f"{j_name}_x"] = float(k[j_i, 0])
+                    rec[f"{j_name}_y"] = float(k[j_i, 1])
+                rows.append(rec)
+    cf_csv = tmp_path / "keypoints_raw.csv"
+    pd.DataFrame(rows).to_csv(cf_csv, index=False)
+    cf_npz = extract_caucafall_to_npz(cf_csv, tmp_path / "caucafall_pose.npz")
+    x_cf, y_cf, g_cf, v_cf = load_npz_cache(cf_npz, "caucafall")
+    assert x_cf.ndim == 3 and x_cf.shape[1:] == (30, RAW_DIM)
+    assert int((y_cf == 1).sum()) > 0 and int((y_cf == 0).sum()) > 0
+    assert set(g_cf) == {"caucafall:Subject.1", "caucafall:Subject.2"}
+    assert np.all(np.isfinite(x_cf)) and float(v_cf.mean()) > 0.9
+
+    # 2. GMDCSA-24 timestamp interval regex across all 3 real CSV styles
+    assert parse_gmdcsa24_fall_intervals("Falling (SW)[3.4 to 6]; Sitting[0 to 3.4]") == [(3.4, 6.0)]
+    assert parse_gmdcsa24_fall_intervals("Fall (FW)[0 to 3]") == [(0.0, 3.0)]
+    assert parse_gmdcsa24_fall_intervals("Sitting[0 to 1]; Sleeping[2 to 8]") == []
+
+    # 3. GMDCSA-24 video extractor on real-pixel synthetic Subject 1
+    s1_fall = tmp_path / "gmdcsa" / "Subject 1" / "Fall"
+    s1_adl = tmp_path / "gmdcsa" / "Subject 1" / "ADL"
+    s1_fall.mkdir(parents=True)
+    s1_adl.mkdir(parents=True)
+    build_real_pixel_video(s1_fall / "01.mp4", mode="rapid_fall")
+    build_real_pixel_video(s1_adl / "01.mp4", mode="standing_walk")
+    (tmp_path / "gmdcsa" / "Subject 1" / "Fall.csv").write_text(
+        "File Name,Length (seconds),Time of Recording,Attire,Description,Classes\n"
+        "01.mp4,3.67,Day,Casual,Fall,Falling (SW)[1.5 to 3.6]; Standing[0 to 1.5]\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "gmdcsa" / "Subject 1" / "ADL.csv").write_text(
+        "File Name,Length (seconds),Time of Recording,Attire,Description,Classes\n"
+        "01.mp4,3.33,Day,Casual,Walk,Walking[0 to 3.3]\n",
+        encoding="utf-8",
+    )
+    gm_npz = extract_gmdcsa24_to_npz(
+        tmp_path / "gmdcsa",
+        tmp_path / "gmdcsa24_pose.npz",
+        yolo_weights=str(ROOT_DIR / "yolo11n-pose.pt"),
+        imgsz=320,
+        device="cpu",
+    )
+    x_gm, y_gm, g_gm, _ = load_npz_cache(gm_npz, "gmdcsa24")
+    assert x_gm.shape[1:] == (30, RAW_DIM)
+    assert int((y_gm == 1).sum()) >= 1 and int((y_gm == 0).sum()) >= 1
+    assert len(np.unique(g_gm)) == 2
+
+
+def test_multiperson_outdoor_extractor_custom_vn_and_negative_only_sampler(tmp_path: Path) -> None:
+    from ultralytics import YOLO
+    from conftest import ROOT_DIR, build_real_pixel_video
+    from training.datasets import DynamicSourceHNMSampler
+    from training.extract_public_datasets import (
+        extract_custom_outdoor_folder_to_npz,
+        extract_multiperson_outdoor_tracks_raw52,
+        load_npz_cache,
+    )
+
+    walk_mp4 = build_real_pixel_video(tmp_path / "walk.mp4", mode="standing_walk")
+    fall_mp4 = build_real_pixel_video(tmp_path / "fall.mp4", mode="rapid_fall")
+    pose_model = YOLO(str(ROOT_DIR / "yolo11n-pose.pt"))
+
+    # 1. Standing outdoor walk -> yields clean y=0 Hard Negative windows via ByteTrack
+    wx_w, wy_w, wg_w, _ = extract_multiperson_outdoor_tracks_raw52(
+        walk_mp4, pose_model, group_id="outdoor_street:walk", imgsz=320, device="cpu"
+    )
+    assert len(wx_w) >= 1
+    assert all(y_i == 0 for y_i in wy_w)
+    assert all(g_i == "outdoor_street:walk" for g_i in wg_w)
+
+    # 2. Label-Noise Safety Filter must drop horizontal collapsed windows when filtering unlabeled traffic
+    wx_unfiltered, _, _, _ = extract_multiperson_outdoor_tracks_raw52(
+        fall_mp4, pose_model, group_id="outdoor_street:fall", imgsz=320, device="cpu", filter_collapsed_outliers=False
+    )
+    wx_filtered, _, _, _ = extract_multiperson_outdoor_tracks_raw52(
+        fall_mp4, pose_model, group_id="outdoor_street:fall", imgsz=320, device="cpu", filter_collapsed_outliers=True
+    )
+    assert len(wx_filtered) < len(wx_unfiltered)
+
+    # 3. Custom Vietnam/Hanoi drop-in folder (`adl/` + `fall/` + `annotations.csv`)
+    cust_dir = tmp_path / "custom_vn"
+    (cust_dir / "adl").mkdir(parents=True)
+    (cust_dir / "fall").mkdir(parents=True)
+    (cust_dir / "adl" / "hanoi_walk.mp4").write_bytes(walk_mp4.read_bytes())
+    (cust_dir / "fall" / "hanoi_crash.mp4").write_bytes(fall_mp4.read_bytes())
+    (cust_dir / "fall" / "annotations.csv").write_text(
+        "filename,start_sec,end_sec\nhanoi_crash.mp4,1.5,3.6\n", encoding="utf-8"
+    )
+    cust_npz = extract_custom_outdoor_folder_to_npz(
+        cust_dir, tmp_path / "custom_vn_pose.npz", yolo_weights=str(ROOT_DIR / "yolo11n-pose.pt"), imgsz=320, device="cpu"
+    )
+    x_c, y_c, g_c, _ = load_npz_cache(cust_npz, "custom_vn")
+    assert x_c.shape[1:] == (30, RAW_DIM)
+    assert int((y_c == 1).sum()) >= 1 and int((y_c == 0).sum()) >= 1
+
+    # 4. DynamicSourceHNMSampler preserves exact target_pos_ratio=0.30 with negative-only outdoor sources
+    sources = np.array(["safer"] * 1000 + ["caucafall"] * 200 + ["outdoor_street"] * 200 + ["vn_traffic"] * 200)
+    y = np.zeros(len(sources), dtype=np.int64)
+    y[:150] = 1
+    y[1000:1080] = 1
+    sampler = DynamicSourceHNMSampler(
+        y_train=y,
+        sources_train=sources,
+        source_target_weights={"safer": 0.40, "caucafall": 0.30, "outdoor_street": 0.15, "vn_traffic": 0.15},
+        target_pos_ratio=0.30,
+        num_samples=20000,
+        seed=42,
+    )
+    drawn = np.array(list(iter(sampler)))
+    pos_ratio = float(np.mean(y[drawn] == 1))
+    vn_share = float(np.mean(sources[drawn] == "vn_traffic"))
+    assert 0.27 <= pos_ratio <= 0.33, f"Expected ~0.30 pos ratio on epoch 1, got {pos_ratio:.3f}"
+    assert vn_share >= 0.08, f"Expected vn_traffic Hard Negatives sampled substantially, got {vn_share:.3f}"

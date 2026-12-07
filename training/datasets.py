@@ -128,6 +128,16 @@ class DynamicSourceHNMSampler(Sampler[int]):
             elif n_neg > 0:
                 base[m_neg] = w_s / n_neg
 
+        # Re-normalize global positive vs negative mass so negative-only outdoor Hard-Negative
+        # sources (e.g. outdoor_street, vn_traffic) never dilute `target_pos_ratio` on early epochs.
+        pos_mask = self.y == 1
+        neg_mask = self.y == 0
+        pos_mass = float(base[pos_mask].sum())
+        neg_mass = float(base[neg_mask].sum())
+        if pos_mass > 0.0 and neg_mass > 0.0:
+            base[pos_mask] *= self.target_pos_ratio / pos_mass
+            base[neg_mask] *= (1.0 - self.target_pos_ratio) / neg_mass
+
         base_sum = base.sum()
         self.base_weights = (base / base_sum) if base_sum > 0 else np.full(self.n, 1.0 / max(self.n, 1))
         self.hnm_multipliers = np.ones(self.n, dtype=np.float64)
