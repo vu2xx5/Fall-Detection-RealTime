@@ -14,7 +14,7 @@ from typing import Any, Callable
 import torch
 import torch.nn as nn
 
-from model import ImprovedBiLSTM
+from model import ImprovedBiLSTM, STGCNFallNet, SkeletonTransformerFallNet
 
 
 class BaseFallSequenceModel(nn.Module, ABC):
@@ -57,6 +57,39 @@ def _build_improved_bilstm(
 ) -> ImprovedBiLSTM:
     """Build exact ImprovedBiLSTM architecture compatible with model.py & fall_bilstm_v2.pt."""
     return ImprovedBiLSTM(in_dim=in_dim, hidden=hidden, dropout=dropout)
+
+
+@register_model("stgcn")
+def _build_stgcn(
+    in_dim: int = 108,
+    hidden: int = 96,
+    dropout: float = 0.30,
+    drop_path: float = 0.10,
+    **_extra: Any,
+) -> STGCNFallNet:
+    """Build Adaptive Multi-Scale ST-GCN on the COCO-17 anatomical graph."""
+    return STGCNFallNet(in_dim=in_dim, hidden=hidden, dropout=dropout, drop_path=drop_path)
+
+
+@register_model("skeleton_transformer")
+def _build_skeleton_transformer(
+    in_dim: int = 108,
+    hidden: int = 160,
+    dropout: float = 0.30,
+    n_heads: int = 4,
+    num_layers: int = 4,
+    drop_path: float = 0.10,
+    **_extra: Any,
+) -> SkeletonTransformerFallNet:
+    """Build ONNX-safe Multi-Scale Skeleton Transformer with intrinsic Bone + Acceleration streams."""
+    return SkeletonTransformerFallNet(
+        in_dim=in_dim,
+        hidden=hidden,
+        dropout=dropout,
+        n_heads=n_heads,
+        num_layers=num_layers,
+        drop_path=drop_path,
+    )
 
 
 def build_model(

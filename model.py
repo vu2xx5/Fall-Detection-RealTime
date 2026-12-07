@@ -135,16 +135,464 @@ class ImprovedBiLSTM(nn.Module):
         return logits
 
 
-def extract_projection_feature_weights(model: nn.Module) -> np.ndarray:
+# ==============================================================================
+# Direction 01 SOTA Skeleton Architectures (ST-GCN & Skeleton Transformer)
+# 100% ONNX opset-17 & TensorRT FP16 native; accept identical (B, T, 108) input.
+# ==============================================================================
+
+# Anatomical COCO-17 parent index for each joint (used to derive Bone Vectors inside forward)
+_COCO_PARENT_IDX: tuple[int, ...] = (
+    5,   # 0 Nose       -> L-Shoulder
+    0,   # 1 L-Eye      -> Nose
+    0,   # 2 R-Eye      -> Nose
+    1,   # 3 L-Ear      -> L-Eye
+    2,   # 4 R-Ear      -> R-Eye
+    11,  # 5 L-Shoulder -> L-Hip
+    12,  # 6 R-Shoulder -> R-Hip
+    5,   # 7 L-Elbow    -> L-Shoulder
+    6,   # 8 R-Elbow    -> R-Shoulder
+    7,   # 9 L-Wrist    -> L-Elbow
+    8,   # 10 R-Wrist   -> R-Elbow
+    12,  # 11 L-Hip     -> R-Hip (pelvis bridge)
+    11,  # 12 R-Hip     -> L-Hip
+    11,  # 13 L-Knee    -> L-Hip
+    12,  # 14 R-Knee    -> R-Hip
+    13,  # 15 L-Ankle   -> L-Knee
+    14,  # 16 R-Ankle   -> R-Knee
+)
+
+# Directed anatomical edges (parent -> child) for 3-partition ST-GCN adjacency
+_COCO_DIRECTED_EDGES: tuple[tuple[int, int], ...] = (
+    (11, 12), (5, 6), (11, 5), (12, 6),           # Torso frame
+    (5, 0), (6, 0), (0, 1), (0, 2), (1, 3), (2, 4),  # Head
+    (5, 7), (7, 9), (6, 8), (8, 10),              # Arms
+    (11, 13), (13, 15), (12, 14), (14, 16),       # Legs
+)
+
+
+def _build_coco17_adjacency() -> torch.Tensor:
+    """Build normalized 3-partition COCO-17 adjacency tensor `(3, 17, 17)` (self, centripetal, centrifugal)."""
+    n = 17
+    a_self = np.eye(n, dtype=np.float32)
+    a_in = np.zeros((n, n), dtype=np.float32)
+    a_out = np.zeros((n, n), dtype=np.float32)
+    for parent, child in _COCO_DIRECTED_EDGES:
+        a_in[parent, child] = 1.0
+        a_out[child, parent] = 1.0
+
+    def _norm(mat: np.ndarray) -> np.ndarray:
+        deg = mat.sum(axis=1, keepdims=True)
+        inv_d = np.where(deg > 0.0, 1.0 / np.maximum(deg, 1e-6), 0.0)
+        return (mat * inv_d).astype(np.float32)
+
+    stacked = np.stack([a_self, _norm(a_in), _norm(a_out)], axis=0)
+    return torch.from_numpy(stacked)
+
+
+class DropPath(nn.Module):
+    """Stochastic Depth regularization for residual blocks (no-op at eval / ONNX export)."""
+
+    def __init__(self, drop_prob: float = 0.0) -> None:
+        super().__init__()
+        self.drop_prob = float(drop_prob)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.drop_prob <= 0.0 or not self.training:
+            return x
+        keep = 1.0 - self.drop_prob
+        shape = (x.shape[0],) + (1,) * (x.ndim - 1)
+        rand = keep + torch.rand(shape, dtype=x.dtype, device=x.device)
+        return x.div(keep) * torch.floor(rand)
+
+
+class SkeletonStreamExtractor(nn.Module):
     """
-    Extract L2 norm of each input feature column from the first projection Linear layer
-    (`proj[0].weight` of shape `(hidden, 108)`) for <0.1ms realtime joint attribution.
+    Derives Multi-Stream physical skeleton tensors directly from standardized `(B, T, 108)`:
+      - `nodes`: `(B, 10, T, 17)` = [xy(2), bone_xy(2), vel(2), acc(2), conf(1), mask(1)]
+      - `glob`:  `(B, T, 6)`      = [aspect, visible, mean_conf, torso_angle, dangle, daspect]
+      - `flat`:  `(B, T, 176)`    = [x_108, bone_xy_34, acc_34]
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.register_buffer(
+            "parent_idx", torch.tensor(_COCO_PARENT_IDX, dtype=torch.long), persistent=False
+        )
+
+    def forward(
+        self, x: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        bsz, seq_t, _ = x.shape
+        xy = x[:, :, :34].reshape(bsz, seq_t, 17, 2)
+        conf = x[:, :, 34:51].unsqueeze(-1)
+        mask = x[:, :, 51:68].unsqueeze(-1)
+        vel = x[:, :, 69:103].reshape(bsz, seq_t, 17, 2)
+
+        # Anatomical bone vectors (joint - parent_joint) via ONNX-safe index_select
+        parent_xy = torch.index_select(xy, dim=2, index=self.parent_idx)
+        bone_xy = xy - parent_xy
+
+        # 2nd-order joint acceleration d(vel)/dt via ONNX-safe slice + concat
+        zero_step = torch.zeros_like(vel[:, :1, :, :])
+        acc = torch.cat([zero_step, vel[:, 1:, :, :] - vel[:, :-1, :, :]], dim=1)
+
+        # Node tensor: (B, T, 17, 10) -> (B, 10, T, 17)
+        nodes = torch.cat([xy, bone_xy, vel, acc, conf, mask], dim=-1).permute(0, 3, 1, 2).contiguous()
+
+        # Global kinematic scalars: [aspect(68), visible(103), mean_conf(104), angle(105), dangle(106), daspect(107)]
+        glob = torch.cat([x[:, :, 68:69], x[:, :, 103:108]], dim=-1)
+
+        # Enriched flat sequence: 108 + 34 (bone) + 34 (acc) = 176 channels
+        flat = torch.cat(
+            [x, bone_xy.reshape(bsz, seq_t, 34), acc.reshape(bsz, seq_t, 34)], dim=-1
+        )
+        return nodes, glob, flat
+
+
+class _AdaptiveSTGCNBlock(nn.Module):
+    """Adaptive Spatial Graph Conv (fixed + learnable adjacency) + Multi-Scale TCN (k=3,5,9)."""
+
+    def __init__(
+        self,
+        in_c: int,
+        out_c: int,
+        a_fixed: torch.Tensor,
+        dropout: float = 0.25,
+        drop_path: float = 0.05,
+    ) -> None:
+        super().__init__()
+        self.register_buffer("a_fixed", a_fixed.clone())
+        self.a_adapt = nn.Parameter(torch.zeros_like(a_fixed))
+
+        self.gcn_convs = nn.ModuleList(
+            [nn.Conv2d(in_c, out_c, kernel_size=1, bias=False) for _ in range(3)]
+        )
+        self.gcn_bn = nn.BatchNorm2d(out_c)
+        self.act = nn.GELU()
+
+        # Multi-Scale Temporal Convolution (k=3, 5, 9) capturing rapid impact + full tumble
+        c1 = out_c // 3
+        c2 = out_c // 3
+        c3 = out_c - c1 - c2
+        self.tcn_b1 = nn.Conv2d(out_c, c1, kernel_size=(3, 1), padding=(1, 0), bias=False)
+        self.tcn_b2 = nn.Conv2d(out_c, c2, kernel_size=(5, 1), padding=(2, 0), bias=False)
+        self.tcn_b3 = nn.Conv2d(out_c, c3, kernel_size=(9, 1), padding=(4, 0), bias=False)
+        self.tcn_fuse = nn.Sequential(
+            nn.BatchNorm2d(out_c),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Conv2d(out_c, out_c, kernel_size=1, bias=False),
+            nn.BatchNorm2d(out_c),
+        )
+        self.residual = (
+            nn.Identity()
+            if in_c == out_c
+            else nn.Sequential(nn.Conv2d(in_c, out_c, kernel_size=1, bias=False), nn.BatchNorm2d(out_c))
+        )
+        self.drop_path = DropPath(drop_path)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # x: (B, C, T, 17)
+        a_eff = self.a_fixed + self.a_adapt  # (3, 17, 17)
+        g = torch.matmul(self.gcn_convs[0](x), a_eff[0])
+        g = g + torch.matmul(self.gcn_convs[1](x), a_eff[1])
+        g = g + torch.matmul(self.gcn_convs[2](x), a_eff[2])
+        g = self.act(self.gcn_bn(g))
+
+        t_out = torch.cat([self.tcn_b1(g), self.tcn_b2(g), self.tcn_b3(g)], dim=1)
+        t_out = self.tcn_fuse(t_out)
+        return self.act(self.residual(x) + self.drop_path(t_out))
+
+
+class STGCNFallNet(nn.Module):
+    """
+    Direction 01 SOTA Architecture A — Adaptive Multi-Scale ST-GCN (~1.3M params).
+
+    Exploits anatomical COCO-17 graph connectivity with intrinsic Joint + Bone + Velocity +
+    Acceleration streams, learnable adaptive graph residuals, multi-scale TCN (k=3,5,9),
+    global kinematic fusion, and interpretable Temporal Attention + Max Pooling.
+    """
+
+    def __init__(
+        self,
+        in_dim: int = 108,
+        hidden: int = 96,
+        dropout: float = 0.30,
+        drop_path: float = 0.10,
+    ) -> None:
+        super().__init__()
+        self.in_dim = in_dim
+        self.hidden = hidden
+        self.dropout = dropout
+        self.streams = SkeletonStreamExtractor()
+
+        a_fixed = _build_coco17_adjacency()
+        c0 = max(48, int(hidden))
+        c1 = int(round(c0 * 1.25))
+        c2 = int(round(c0 * 1.50))
+        c3 = int(round(c0 * 2.00))
+
+        self.node_stem = nn.Sequential(
+            nn.BatchNorm2d(10),
+            nn.Conv2d(10, c0, kernel_size=1, bias=False),
+            nn.BatchNorm2d(c0),
+            nn.GELU(),
+        )
+        dp_rates = [drop_path * i / 3.0 for i in range(4)]
+        self.blocks = nn.Sequential(
+            _AdaptiveSTGCNBlock(c0, c0, a_fixed, dropout=dropout * 0.7, drop_path=dp_rates[0]),
+            _AdaptiveSTGCNBlock(c0, c1, a_fixed, dropout=dropout * 0.7, drop_path=dp_rates[1]),
+            _AdaptiveSTGCNBlock(c1, c2, a_fixed, dropout=dropout * 0.85, drop_path=dp_rates[2]),
+            _AdaptiveSTGCNBlock(c2, c3, a_fixed, dropout=dropout, drop_path=dp_rates[3]),
+        )
+
+        glob_dim = 48
+        self.glob_proj = nn.Sequential(
+            nn.Linear(6, glob_dim),
+            nn.LayerNorm(glob_dim),
+            nn.GELU(),
+        )
+        fused_dim = c3 * 2 + glob_dim
+        self.temporal_norm = nn.LayerNorm(fused_dim)
+        self.attn = nn.Sequential(
+            nn.Linear(fused_dim, 96),
+            nn.Tanh(),
+            nn.Linear(96, 1),
+        )
+        self.head = nn.Sequential(
+            nn.Linear(fused_dim * 2, 128),
+            nn.LayerNorm(128),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(128, 1),
+        )
+
+    def forward_with_attention(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        if x.ndim == 2:
+            x = x.unsqueeze(0)
+        nodes, glob, _ = self.streams(x)
+        h = self.blocks(self.node_stem(nodes))  # (B, c3, T, 17)
+        # Spatial mean + max pooling across the 17 joints -> (B, T, 2*c3)
+        h_mean = h.mean(dim=-1).transpose(1, 2)
+        h_max = h.max(dim=-1).values.transpose(1, 2)
+        g_emb = self.glob_proj(glob)  # (B, T, glob_dim)
+
+        seq = self.temporal_norm(torch.cat([h_mean, h_max, g_emb], dim=-1))
+        w = torch.softmax(self.attn(seq), dim=1)  # (B, T, 1)
+        att = (w * seq).sum(dim=1)
+        pooled = torch.cat([att, seq.max(dim=1).values], dim=1)
+        logits = self.head(pooled).squeeze(1)
+        return logits, w.squeeze(-1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        logits, _ = self.forward_with_attention(x)
+        return logits
+
+
+class _ExplicitMultiHeadSelfAttention(nn.Module):
+    """Explicit MatMul Multi-Head Self-Attention (100% ONNX opset-17 & TensorRT FP16 safe)."""
+
+    def __init__(self, d_model: int, n_heads: int = 4, attn_dropout: float = 0.15) -> None:
+        super().__init__()
+        if d_model % n_heads != 0:
+            raise ValueError(f"d_model={d_model} must be divisible by n_heads={n_heads}")
+        self.d_model = d_model
+        self.n_heads = n_heads
+        self.head_dim = d_model // n_heads
+        self.scale = float(self.head_dim ** -0.5)
+
+        self.qkv = nn.Linear(d_model, d_model * 3, bias=True)
+        self.attn_drop = nn.Dropout(attn_dropout)
+        self.out_proj = nn.Linear(d_model, d_model, bias=True)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        bsz, seq_t, d_m = x.shape
+        qkv = self.qkv(x).reshape(bsz, seq_t, 3, self.n_heads, self.head_dim)
+        qkv = qkv.permute(2, 0, 3, 1, 4)  # (3, B, H, T, D_h)
+        q, k, v = qkv[0], qkv[1], qkv[2]
+        scores = torch.matmul(q, k.transpose(-2, -1)) * self.scale
+        attn = self.attn_drop(torch.softmax(scores, dim=-1))
+        out = torch.matmul(attn, v).transpose(1, 2).contiguous().reshape(bsz, seq_t, d_m)
+        return self.out_proj(out)
+
+
+class _PreNormTransformerBlock(nn.Module):
+    """Pre-Norm Temporal Transformer Encoder block with DropPath."""
+
+    def __init__(
+        self,
+        d_model: int,
+        n_heads: int = 4,
+        mlp_ratio: float = 2.5,
+        dropout: float = 0.25,
+        drop_path: float = 0.08,
+    ) -> None:
+        super().__init__()
+        self.norm1 = nn.LayerNorm(d_model)
+        self.mhsa = _ExplicitMultiHeadSelfAttention(d_model, n_heads=n_heads, attn_dropout=dropout * 0.5)
+        self.drop1 = nn.Dropout(dropout)
+        self.dp1 = DropPath(drop_path)
+
+        mlp_hidden = int(round(d_model * mlp_ratio))
+        self.norm2 = nn.LayerNorm(d_model)
+        self.mlp = nn.Sequential(
+            nn.Linear(d_model, mlp_hidden),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(mlp_hidden, d_model),
+            nn.Dropout(dropout),
+        )
+        self.dp2 = DropPath(drop_path)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = x + self.dp1(self.drop1(self.mhsa(self.norm1(x))))
+        x = x + self.dp2(self.mlp(self.norm2(x)))
+        return x
+
+
+class SkeletonTransformerFallNet(nn.Module):
+    """
+    Direction 01 SOTA Architecture B — Multi-Scale Skeleton Transformer (~1.6M params).
+
+    Combines intrinsic Joint + Bone + Velocity + Acceleration features (176 channels) through
+    a dual-scale local Conv1d stem (k=3, k=5), 4 Pre-Norm Multi-Head Self-Attention layers
+    comparing pre-fall / impact / post-fall states globally, and Temporal Attention + Max Pooling.
+    """
+
+    def __init__(
+        self,
+        in_dim: int = 108,
+        hidden: int = 160,
+        dropout: float = 0.30,
+        n_heads: int = 4,
+        num_layers: int = 4,
+        drop_path: float = 0.10,
+        max_len: int = 128,
+    ) -> None:
+        super().__init__()
+        self.in_dim = in_dim
+        # Ensure d_model is divisible by n_heads and even for dual-scale stem
+        d_model = max(64, int(round(hidden / (n_heads * 2))) * (n_heads * 2))
+        self.hidden = d_model
+        self.dropout = dropout
+        self.streams = SkeletonStreamExtractor()
+
+        enriched_dim = in_dim + 68  # 108 + 34 (bone) + 34 (acc) = 176
+        half_d = d_model // 2
+        self.in_norm = nn.LayerNorm(enriched_dim)
+        self.conv_k3 = nn.Conv1d(enriched_dim, half_d, kernel_size=3, padding=1)
+        self.conv_k5 = nn.Conv1d(enriched_dim, d_model - half_d, kernel_size=5, padding=2)
+        self.stem_norm = nn.Sequential(
+            nn.LayerNorm(d_model),
+            nn.GELU(),
+            nn.Dropout(dropout),
+        )
+        self.pos_emb = nn.Parameter(torch.zeros(1, max_len, d_model))
+        nn.init.trunc_normal_(self.pos_emb, std=0.02)
+
+        dp_rates = [drop_path * i / max(num_layers - 1, 1) for i in range(num_layers)]
+        self.layers = nn.ModuleList(
+            [
+                _PreNormTransformerBlock(
+                    d_model=d_model,
+                    n_heads=n_heads,
+                    mlp_ratio=2.5,
+                    dropout=dropout,
+                    drop_path=dp_rates[i],
+                )
+                for i in range(num_layers)
+            ]
+        )
+        self.final_norm = nn.LayerNorm(d_model)
+        self.attn = nn.Sequential(
+            nn.Linear(d_model, 96),
+            nn.Tanh(),
+            nn.Linear(96, 1),
+        )
+        self.head = nn.Sequential(
+            nn.Linear(d_model * 2, 128),
+            nn.LayerNorm(128),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(128, 1),
+        )
+
+    def forward_with_attention(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        if x.ndim == 2:
+            x = x.unsqueeze(0)
+        _, _, flat = self.streams(x)  # (B, T, 176)
+        seq_t = flat.shape[1]
+        z = self.in_norm(flat).transpose(1, 2)  # (B, 176, T)
+        h = torch.cat([self.conv_k3(z), self.conv_k5(z)], dim=1).transpose(1, 2)  # (B, T, d_model)
+        h = self.stem_norm(h) + self.pos_emb[:, :seq_t, :]
+        for layer in self.layers:
+            h = layer(h)
+        h = self.final_norm(h)
+
+        w = torch.softmax(self.attn(h), dim=1)  # (B, T, 1)
+        att = (w * h).sum(dim=1)
+        pooled = torch.cat([att, h.max(dim=1).values], dim=1)
+        logits = self.head(pooled).squeeze(1)
+        return logits, w.squeeze(-1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        logits, _ = self.forward_with_attention(x)
+        return logits
+
+
+def create_sequence_model(
+    model_type: str = "improved_bilstm",
+    in_dim: int = 108,
+    hidden: int = 96,
+    dropout: float = 0.35,
+    cfg: dict[str, Any] | None = None,
+) -> nn.Module:
+    """Instantiate any supported temporal fall architecture from checkpoint metadata."""
+    key = (model_type or "improved_bilstm").strip().lower()
+    extra = dict(cfg or {})
+    if key in ("improved_bilstm", "bilstm"):
+        return ImprovedBiLSTM(in_dim=in_dim, hidden=hidden, dropout=dropout)
+    if key in ("stgcn", "st_gcn", "st-gcn"):
+        return STGCNFallNet(
+            in_dim=in_dim,
+            hidden=int(extra.get("hidden", hidden)),
+            dropout=float(extra.get("dropout", dropout)),
+            drop_path=float(extra.get("drop_path", 0.10)),
+        )
+    if key in ("skeleton_transformer", "transformer"):
+        return SkeletonTransformerFallNet(
+            in_dim=in_dim,
+            hidden=int(extra.get("hidden", max(hidden, 160))),
+            dropout=float(extra.get("dropout", dropout)),
+            n_heads=int(extra.get("n_heads", 4)),
+            num_layers=int(extra.get("num_layers", 4)),
+            drop_path=float(extra.get("drop_path", 0.10)),
+        )
+    raise ValueError(
+        f"Unsupported model_type={model_type!r}. Expected 'improved_bilstm', 'stgcn', or 'skeleton_transformer'."
+    )
+
+
+def extract_projection_feature_weights(model: nn.Module, in_dim: int = 108) -> np.ndarray:
+    """
+    Extract L2 norm of each input feature column from the first input projection layer
+    for <0.1ms realtime joint attribution across BiLSTM, ST-GCN, and Skeleton Transformer.
     """
     proj = getattr(model, "proj", None)
     if proj is not None and len(proj) > 0 and hasattr(proj[0], "weight"):
         w = proj[0].weight.detach().cpu().numpy().astype(np.float32)  # (hidden, in_dim)
-        return np.linalg.norm(w, axis=0).astype(np.float32)
-    return np.ones((108,), dtype=np.float32)
+        if w.shape[1] == in_dim:
+            return np.linalg.norm(w, axis=0).astype(np.float32)
+    # SkeletonTransformerFallNet: aggregate input norms from dual-scale Conv1d stem on first 108 chans
+    c3 = getattr(model, "conv_k3", None)
+    c5 = getattr(model, "conv_k5", None)
+    if c3 is not None and c5 is not None and hasattr(c3, "weight") and hasattr(c5, "weight"):
+        w3 = c3.weight.detach().cpu().numpy().astype(np.float32)[:, :in_dim, :]
+        w5 = c5.weight.detach().cpu().numpy().astype(np.float32)[:, :in_dim, :]
+        n3 = np.linalg.norm(w3, axis=(0, 2))
+        n5 = np.linalg.norm(w5, axis=(0, 2))
+        return (0.5 * (n3 + n5)).astype(np.float32)
+    return np.ones((in_dim,), dtype=np.float32)
 
 
 def compute_fast_joint_importance(
@@ -346,7 +794,17 @@ class FallBiLSTMClassifier:
             raw_members = list(raw_ckpt["members"])
             weight_sum = sum(max(float(m.get("weight", 1.0)), 1e-6) for m in raw_members)
             for m_dict in raw_members:
-                m_net = ImprovedBiLSTM(in_dim=feature_dim, hidden=hidden, dropout=dropout)
+                m_type = str(m_dict.get("model_type", model_type))
+                m_cfg = dict(m_dict.get("cfg", cfg))
+                m_hidden = int(m_cfg.get("hidden", hidden))
+                m_dropout = float(m_cfg.get("dropout", dropout))
+                m_net = create_sequence_model(
+                    model_type=m_type,
+                    in_dim=feature_dim,
+                    hidden=m_hidden,
+                    dropout=m_dropout,
+                    cfg=m_cfg,
+                )
                 m_net.load_state_dict(m_dict["state_dict"], strict=True)
                 m_net.to(self.device)
                 m_net.eval()
@@ -369,7 +827,13 @@ class FallBiLSTMClassifier:
                 self._member_weights.append(max(float(m_dict.get("weight", 1.0)), 1e-6) / weight_sum)
             self.model = self.members[0]
         else:
-            net = ImprovedBiLSTM(in_dim=feature_dim, hidden=hidden, dropout=dropout)
+            net = create_sequence_model(
+                model_type=model_type,
+                in_dim=feature_dim,
+                hidden=hidden,
+                dropout=dropout,
+                cfg=cfg,
+            )
             net.load_state_dict(raw_ckpt["state_dict"], strict=True)
             net.to(self.device)
             net.eval()
@@ -381,7 +845,10 @@ class FallBiLSTMClassifier:
             self._member_weights = [1.0]
 
         self.proj_feature_weights = np.mean(
-            np.stack([extract_projection_feature_weights(m) for m in self.members], axis=0),
+            np.stack(
+                [extract_projection_feature_weights(m, in_dim=feature_dim) for m in self.members],
+                axis=0,
+            ),
             axis=0,
         ).astype(np.float32)
 

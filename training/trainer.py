@@ -8,6 +8,7 @@ from __future__ import annotations
 import copy
 import gc
 import json
+import os
 import random
 from pathlib import Path
 from typing import Any
@@ -29,7 +30,7 @@ from torch.utils.data import DataLoader
 from anti_adl import MultiPersonFallTracker
 from config import AntiADLConfig, BiLSTMConfig, PoseTrackingConfig
 from model import resolve_device
-from training.config import TrainConfig
+from training.config import TrainConfig, auto_tune_config_for_gpu
 from training.datasets import (
     DynamicSourceHNMSampler,
     RawMemmapFallDataset,
@@ -50,6 +51,45 @@ def seed_everything(seed: int) -> None:
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
+
+
+class ModelEMA:
+    """Exponential Moving Average of model weights for smoother OOD generalization."""
+
+    def __init__(self, model: nn.Module, decay: float = 0.995) -> None:
+        self.decay = float(np.clip(decay, 0.9, 0.9999))
+        self.step_count = 0
+        self.shadow: dict[str, torch.Tensor] = {
+            k: v.detach().clone().float() for k, v in model.state_dict().items()
+        }
+
+    @torch.no_grad()
+    def update(self, model: nn.Module) -> None:
+        self.step_count += 1
+        eff_decay = min(self.decay, (1.0 + self.step_count) / (10.0 + self.step_count))
+        for k, v in model.state_dict().items():
+            if v.dtype.is_floating_point:
+                self.shadow[k].mul_(eff_decay).add_(v.detach().float(), alpha=1.0 - eff_decay)
+            else:
+                self.shadow[k] = v.detach().clone()
+
+    def state_dict_cpu(self) -> dict[str, torch.Tensor]:
+        return {k: v.detach().cpu().clone() for k, v in self.shadow.items()}
+
+
+def _resolve_amp_dtype(device: torch.device, use_amp: bool) -> torch.dtype | None:
+    if not use_amp or device.type != "cuda":
+        return None
+    if hasattr(torch.cuda, "is_bf16_supported") and torch.cuda.is_bf16_supported():
+        return torch.bfloat16
+    return torch.float16
+
+
+def _atomic_torch_save(payload: dict[str, Any], target_path: Path) -> None:
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target_path.with_suffix(target_path.suffix + ".tmp")
+    torch.save(payload, str(tmp_path))
+    os.replace(str(tmp_path), str(target_path))
 
 
 @torch.inference_mode()
@@ -345,11 +385,28 @@ def train_single_seed(
         **cfg.model_kwargs,
     ).to(device)
 
+    amp_dtype = _resolve_amp_dtype(device, cfg.use_amp)
+    use_grad_scaler = amp_dtype == torch.float16
+    grad_scaler = torch.amp.GradScaler("cuda", enabled=use_grad_scaler) if hasattr(torch, "amp") else None
+    ema = ModelEMA(model, decay=cfg.ema_decay) if cfg.use_ema else None
+    ema_eval_model = (
+        build_model(
+            model_name=cfg.model_name,
+            in_dim=cfg.in_dim,
+            hidden=cfg.hidden,
+            dropout=cfg.dropout,
+            **cfg.model_kwargs,
+        ).to(device)
+        if ema is not None
+        else None
+    )
+
     criterion = AsymmetricFocalHNMWithLogitsLoss(cfg.loss_hnm)
     optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
+    warmup_eps = max(0, min(int(cfg.warmup_epochs), max(cfg.epochs - 1, 0)))
     if cfg.scheduler == "cosine":
         scheduler: Any = torch.optim.lr_scheduler.CosineAnnealingLR(
-            optimizer, T_max=max(cfg.epochs, 1), eta_min=cfg.lr * 0.05
+            optimizer, T_max=max(cfg.epochs - warmup_eps, 1), eta_min=cfg.lr * 0.03
         )
     else:
         scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
@@ -364,6 +421,12 @@ def train_single_seed(
     history: list[dict[str, float]] = []
 
     for ep in range(1, cfg.epochs + 1):
+        # Linear LR warmup for stable Transformer / ST-GCN start
+        if warmup_eps > 0 and ep <= warmup_eps:
+            warm_lr = cfg.lr * (float(ep) / float(warmup_eps))
+            for pg in optimizer.param_groups:
+                pg["lr"] = warm_lr
+
         # Level B: Refresh Hard Negative Mining weights periodically after warmup
         hnm_stats: dict[str, float] = {}
         if (
@@ -389,22 +452,52 @@ def train_single_seed(
             xb = xb.to(device, non_blocking=True)
             yb = yb.to(device, non_blocking=True)
             optimizer.zero_grad(set_to_none=True)
-            logits = model(xb)
-            loss = criterion(logits, yb)
-            loss.backward()
-            nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
-            optimizer.step()
+            if amp_dtype is not None:
+                with torch.amp.autocast("cuda", dtype=amp_dtype):
+                    logits = model(xb)
+                    loss = criterion(logits, yb)
+            else:
+                logits = model(xb)
+                loss = criterion(logits, yb)
+
+            if use_grad_scaler and grad_scaler is not None:
+                grad_scaler.scale(loss).backward()
+                grad_scaler.unscale_(optimizer)
+                nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
+                grad_scaler.step(optimizer)
+                grad_scaler.update()
+            else:
+                loss.backward()
+                nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
+                optimizer.step()
+
+            if ema is not None:
+                ema.update(model)
+
             total_loss += float(loss.item()) * len(xb)
             total_seen += len(xb)
 
         val_logits = predict_logits(model, val_dl, device)
         val_probs = sigmoid_np(val_logits)
         val_ap = float(average_precision_score(yva, val_probs)) if len(np.unique(yva)) > 1 else 0.0
+        chosen_state_fn = lambda: {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
 
-        if cfg.scheduler == "cosine":
-            scheduler.step()
-        else:
-            scheduler.step(val_ap)
+        # Evaluate EMA shadow weights and prefer whichever yields higher validation PR-AUC
+        if ema is not None and ema_eval_model is not None and ep >= max(2, warmup_eps):
+            ema_eval_model.load_state_dict(ema.shadow, strict=True)
+            ema_logits = predict_logits(ema_eval_model, val_dl, device)
+            ema_probs = sigmoid_np(ema_logits)
+            ema_ap = float(average_precision_score(yva, ema_probs)) if len(np.unique(yva)) > 1 else 0.0
+            if ema_ap > val_ap:
+                val_ap = ema_ap
+                val_logits = ema_logits
+                chosen_state_fn = ema.state_dict_cpu
+
+        if ep > warmup_eps:
+            if cfg.scheduler == "cosine":
+                scheduler.step()
+            else:
+                scheduler.step(val_ap)
 
         ep_rec = {
             "epoch": ep,
@@ -421,13 +514,13 @@ def train_single_seed(
                 else ""
             )
             print(
-                f"[seed={seed}] Epoch {ep:02d}/{cfg.epochs} | "
+                f"[{cfg.model_name}|seed={seed}] Epoch {ep:02d}/{cfg.epochs} | "
                 f"loss={ep_rec['train_loss']:.4f} | val_PR_AUC={val_ap:.4f}{hnm_msg}"
             )
 
         if val_ap > best_ap + 1e-5:
             best_ap = val_ap
-            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            best_state = chosen_state_fn()
             best_val_logits = val_logits.copy()
             best_epoch = ep
             bad_epochs = 0
@@ -512,29 +605,43 @@ def run_multiseed_experiment(
     ood_videos: list[dict[str, Any]] | None = None,
     device: str | torch.device = "auto",
     verbose: bool = True,
+    artifact_prefix: str | None = None,
 ) -> dict[str, Any]:
     """
-    Execute full Multi-Seed experiment (Directions 02 + 03):
+    Execute full Multi-Seed experiment (Directions 01 + 02 + 03) with Per-Seed Auto-Save & Resume:
       1. Fixed outer `StratifiedGroupKFold(n_splits=5, random_state=42)` test split.
-      2. Train N seeds with Source Balancing + Focal Loss + 2-Stage HNM + Domain Aug.
-      3. Report per-seed + `mean ± std` + Multi-Seed Ensemble across Internal & OOD sets.
-      4. Save both `fall_bilstm_v3_best.pt` (single best) & `fall_bilstm_v3_ensemble.pt`.
+      2. Train N seeds with Source Balancing + Focal Loss + 2-Stage HNM + Domain Aug + EMA + AMP.
+      3. Persist each finished seed atomically to `cfg.checkpoint_cache_dir` (e.g. Google Drive)
+         and auto-resume cleanly if interrupted mid-run.
+      4. Report per-seed + `mean ± std` + Multi-Seed Ensemble across Internal & OOD sets.
+      5. Save both `<prefix>_best.pt` (single best) & `<prefix>_ensemble.pt`.
     """
+    eff_cfg = auto_tune_config_for_gpu(cfg) if cfg.auto_tune_hardware else cfg
     dev = device if isinstance(device, torch.device) else resolve_device(device)
     out_dir = Path(save_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    cache_dir = Path(eff_cfg.checkpoint_cache_dir) if eff_cfg.checkpoint_cache_dir else None
+    if cache_dir is not None:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+
+    prefix = artifact_prefix or (
+        "fall_bilstm_v3"
+        if eff_cfg.model_name == "improved_bilstm"
+        else f"fall_{eff_cfg.model_name}_v4"
+    )
 
     _, source_ids = np.unique(sources, return_inverse=True)
     strat_target = source_ids * 2 + y_all
 
     outer = StratifiedGroupKFold(
-        n_splits=cfg.outer_splits, shuffle=True, random_state=cfg.outer_seed
+        n_splits=eff_cfg.outer_splits, shuffle=True, random_state=eff_cfg.outer_seed
     )
     train_val_idx, test_idx = next(outer.split(np.zeros(len(y_all)), strat_target, groups))
     if verbose:
         print(
-            f"Outer Split | Train+Val: {len(train_val_idx)} | Test: {len(test_idx)} | "
-            f"Test Fall: {int(y_all[test_idx].sum())} | Test Groups: {len(np.unique(groups[test_idx]))}"
+            f"[{eff_cfg.model_name}] Outer Split | Train+Val: {len(train_val_idx)} | Test: {len(test_idx)} | "
+            f"Test Fall: {int(y_all[test_idx].sum())} | Test Groups: {len(np.unique(groups[test_idx]))} | "
+            f"batch={eff_cfg.batch_size} workers={eff_cfg.num_workers}"
         )
 
     y_test = y_all[test_idx]
@@ -548,69 +655,119 @@ def run_multiseed_experiment(
 
     inner_folds = list(
         StratifiedGroupKFold(
-            n_splits=cfg.inner_splits, shuffle=True, random_state=cfg.outer_seed
+            n_splits=eff_cfg.inner_splits, shuffle=True, random_state=eff_cfg.outer_seed
         ).split(np.zeros(len(train_val_idx)), strat_target[train_val_idx], groups[train_val_idx])
     )
 
-    for s_i, seed in enumerate(cfg.seeds):
-        # Cycle inner CV folds across seeds for true cross-fold ensemble diversity
-        tr_rel, va_rel = inner_folds[s_i % len(inner_folds)]
-        tr_idx = train_val_idx[tr_rel]
-        va_idx = train_val_idx[va_rel]
+    model_cfg_dict = {
+        "hidden": eff_cfg.hidden,
+        "dropout": eff_cfg.dropout,
+        "epochs": eff_cfg.epochs,
+        "batch": eff_cfg.batch_size,
+        "lr": eff_cfg.lr,
+        "wd": eff_cfg.weight_decay,
+        "model_name": eff_cfg.model_name,
+        **eff_cfg.model_kwargs,
+    }
 
-        res = train_single_seed(
-            seed=seed,
-            X_raw=X_raw,
-            y_all=y_all,
-            groups=groups,
-            sources=sources,
-            tr_idx=tr_idx,
-            va_idx=va_idx,
-            cfg=cfg,
-            device=dev,
-            verbose=verbose,
+    for s_i, seed in enumerate(eff_cfg.seeds):
+        seed_cache_file = (
+            cache_dir / f"{eff_cfg.model_name}_seed_{seed}.pt" if cache_dir is not None else None
         )
+        res: dict[str, Any] | None = None
+        if seed_cache_file is not None and seed_cache_file.is_file():
+            try:
+                cached = torch.load(str(seed_cache_file), map_location="cpu", weights_only=False)
+                cached_test = cached.get("test_probs")
+                cached_ood = cached.get("ood_probs")
+                valid_test = cached_test is not None and len(cached_test) == len(y_test)
+                valid_ood = (ood_raw is None) or (cached_ood is not None and len(cached_ood) == len(ood_y))
+                if valid_test and valid_ood and cached.get("model_type") == eff_cfg.model_name:
+                    res = cached
+                    if verbose:
+                        tm = res["test_eval"]["overall"]
+                        print(
+                            f"✓ [RESUME {eff_cfg.model_name}|seed={seed}] Loaded from {seed_cache_file.name} | "
+                            f"TEST PR-AUC={tm['pr_auc']:.4f} Prec={tm['precision']*100:.2f}% FP={tm['fp']}"
+                        )
+            except Exception as exc:
+                if verbose:
+                    print(f"[RESUME WARN] Ignoring unreadable cache {seed_cache_file}: {exc}")
 
-        # Evaluate this seed on outer Test set
-        test_dl = DataLoader(
-            RawMemmapFallDataset(X_raw, y_all, res["mean"], res["std"], indices=test_idx, train=False),
-            batch_size=cfg.eval_batch_size,
-            shuffle=False,
-            num_workers=cfg.num_workers,
-        )
-        test_logits = predict_logits(res["model"], test_dl, dev)
-        test_probs = sigmoid_np(test_logits, temperature=res["temperature"])
-        test_probs_per_seed.append(test_probs)
-        test_eval = evaluate_detailed(y_test, test_probs, res["threshold"], g_test, s_test, q_test)
-        res["test_eval"] = test_eval
+        if res is None:
+            tr_rel, va_rel = inner_folds[s_i % len(inner_folds)]
+            tr_idx = train_val_idx[tr_rel]
+            va_idx = train_val_idx[va_rel]
 
-        # Evaluate this seed on external OOD set if provided
-        if ood_raw is not None and ood_y is not None and ood_groups is not None:
-            ood_dl = DataLoader(
-                RawMemmapFallDataset(ood_raw, ood_y, res["mean"], res["std"], train=False),
-                batch_size=cfg.eval_batch_size,
+            res = train_single_seed(
+                seed=seed,
+                X_raw=X_raw,
+                y_all=y_all,
+                groups=groups,
+                sources=sources,
+                tr_idx=tr_idx,
+                va_idx=va_idx,
+                cfg=eff_cfg,
+                device=dev,
+                verbose=verbose,
+            )
+
+            test_dl = DataLoader(
+                RawMemmapFallDataset(X_raw, y_all, res["mean"], res["std"], indices=test_idx, train=False),
+                batch_size=eff_cfg.eval_batch_size,
                 shuffle=False,
-                num_workers=cfg.num_workers,
+                num_workers=eff_cfg.num_workers,
             )
-            ood_logits = predict_logits(res["model"], ood_dl, dev)
-            ood_probs = sigmoid_np(ood_logits, temperature=res["temperature"])
-            ood_probs_per_seed.append(ood_probs)
-            res["ood_metrics"] = compute_metrics_dict(ood_y, ood_probs, res["threshold"], ood_groups)
-        else:
-            res["ood_metrics"] = None
+            test_logits = predict_logits(res["model"], test_dl, dev)
+            test_probs = sigmoid_np(test_logits, temperature=res["temperature"])
+            test_eval = evaluate_detailed(y_test, test_probs, res["threshold"], g_test, s_test, q_test)
+            res["test_probs"] = test_probs
+            res["test_eval"] = test_eval
 
-        if verbose:
-            tm = test_eval["overall"]
-            om = res["ood_metrics"]
-            ood_str = (
-                f" | OOD PR-AUC={om['pr_auc']:.4f} Prec={om['precision']*100:.2f}% Rec={om['recall']*100:.2f}%"
-                if om
-                else ""
-            )
-            print(
-                f"==> [seed={seed}] TEST PR-AUC={tm['pr_auc']:.4f} | Prec={tm['precision']*100:.2f}% | "
-                f"Rec={tm['recall']*100:.2f}% | F1={tm['f1']*100:.2f}% | FP={tm['fp']}{ood_str}"
-            )
+            if ood_raw is not None and ood_y is not None and ood_groups is not None:
+                ood_dl = DataLoader(
+                    RawMemmapFallDataset(ood_raw, ood_y, res["mean"], res["std"], train=False),
+                    batch_size=eff_cfg.eval_batch_size,
+                    shuffle=False,
+                    num_workers=eff_cfg.num_workers,
+                )
+                ood_logits = predict_logits(res["model"], ood_dl, dev)
+                ood_probs = sigmoid_np(ood_logits, temperature=res["temperature"])
+                res["ood_probs"] = ood_probs
+                res["ood_metrics"] = compute_metrics_dict(ood_y, ood_probs, res["threshold"], ood_groups)
+            else:
+                res["ood_probs"] = None
+                res["ood_metrics"] = None
+
+            res["model_type"] = eff_cfg.model_name
+            res["model_cfg"] = dict(model_cfg_dict)
+            # Free live GPU module reference after saving CPU state_dict
+            res.pop("model", None)
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+            if seed_cache_file is not None:
+                _atomic_torch_save(res, seed_cache_file)
+                if verbose:
+                    print(f"  ↳ Saved seed checkpoint cache -> {seed_cache_file}")
+
+            if verbose:
+                tm = test_eval["overall"]
+                om = res["ood_metrics"]
+                ood_str = (
+                    f" | OOD PR-AUC={om['pr_auc']:.4f} Prec={om['precision']*100:.2f}% Rec={om['recall']*100:.2f}%"
+                    if om
+                    else ""
+                )
+                print(
+                    f"==> [{eff_cfg.model_name}|seed={seed}] TEST PR-AUC={tm['pr_auc']:.4f} | "
+                    f"Prec={tm['precision']*100:.2f}% | Rec={tm['recall']*100:.2f}% | "
+                    f"F1={tm['f1']*100:.2f}% | FP={tm['fp']}{ood_str}"
+                )
+
+        test_probs_per_seed.append(np.asarray(res["test_probs"], dtype=np.float32))
+        if res.get("ood_probs") is not None:
+            ood_probs_per_seed.append(np.asarray(res["ood_probs"], dtype=np.float32))
         seed_results.append(res)
 
     # Aggregate Multi-Seed mean +/- std
@@ -627,6 +784,7 @@ def run_multiseed_experiment(
     ens_test_eval = evaluate_detailed(y_test, ens_test_probs, ens_threshold, g_test, s_test, q_test)
 
     ens_ood_metrics = None
+    ens_ood_probs = None
     if ood_probs_per_seed and ood_y is not None and ood_groups is not None:
         ens_ood_probs = np.mean(np.stack(ood_probs_per_seed, axis=0), axis=0).astype(np.float32)
         ens_ood_metrics = compute_metrics_dict(ood_y, ens_ood_probs, ens_threshold, ood_groups)
@@ -652,72 +810,67 @@ def run_multiseed_experiment(
                 }
             )
 
-    # Save Single Best Model checkpoint (`fall_bilstm_v3_best.pt`)
-    best_ckpt_path = out_dir / "fall_bilstm_v3_best.pt"
+    # Save Single Best Model checkpoint (`<prefix>_best.pt`)
+    best_ckpt_path = out_dir / f"{prefix}_best.pt"
     best_artifact = {
         "is_ensemble": False,
-        "model_type": cfg.model_name,
+        "model_type": eff_cfg.model_name,
         "seed": int(best_res["seed"]),
         "state_dict": best_res["state_dict"],
         "mean": best_res["mean"].astype(np.float32),
         "std": best_res["std"].astype(np.float32),
         "temperature": float(best_res["temperature"]),
         "threshold": float(best_res["threshold"]),
-        "seq_len": int(cfg.seq_len),
-        "frame_stride": int(cfg.frame_stride),
-        "raw_dim": int(cfg.raw_dim),
-        "feature_dim": int(cfg.in_dim),
-        "pose_model": cfg.pose_model,
-        "feature_schema": cfg.feature_schema,
-        "cfg": {
-            "hidden": cfg.hidden,
-            "dropout": cfg.dropout,
-            "epochs": cfg.epochs,
-            "batch": cfg.batch_size,
-            "lr": cfg.lr,
-            "wd": cfg.weight_decay,
-            "model_name": cfg.model_name,
-        },
+        "seq_len": int(eff_cfg.seq_len),
+        "frame_stride": int(eff_cfg.frame_stride),
+        "raw_dim": int(eff_cfg.raw_dim),
+        "feature_dim": int(eff_cfg.in_dim),
+        "pose_model": eff_cfg.pose_model,
+        "feature_schema": eff_cfg.feature_schema,
+        "cfg": dict(model_cfg_dict),
         "test_metrics": _clean_json(best_res["test_eval"]["overall"]),
         "ood_metrics": _clean_json(best_res["ood_metrics"]),
         "multiseed_summary": _clean_json({"test": test_agg, "ood": ood_agg}),
     }
-    torch.save(best_artifact, str(best_ckpt_path))
+    _atomic_torch_save(best_artifact, best_ckpt_path)
 
-    # Save Multi-Seed Ensemble checkpoint (`fall_bilstm_v3_ensemble.pt`)
-    ens_ckpt_path = out_dir / "fall_bilstm_v3_ensemble.pt"
+    # Save Multi-Seed Ensemble checkpoint (`<prefix>_ensemble.pt`)
+    ens_ckpt_path = out_dir / f"{prefix}_ensemble.pt"
     members_payload = [
         {
             "seed": int(r["seed"]),
+            "model_type": eff_cfg.model_name,
+            "cfg": dict(r.get("model_cfg", model_cfg_dict)),
             "state_dict": r["state_dict"],
             "mean": r["mean"].astype(np.float32),
             "std": r["std"].astype(np.float32),
             "temperature": float(r["temperature"]),
             "weight": float(1.0 / len(seed_results)),
+            "val_pr_auc": float(r["val_metrics"].get("pr_auc", 0.5)),
         }
         for r in seed_results
     ]
     ens_artifact = {
         "is_ensemble": True,
-        "model_type": cfg.model_name,
-        "state_dict": best_res["state_dict"],  # Backward-compatibility reference
+        "model_type": eff_cfg.model_name,
+        "state_dict": best_res["state_dict"],
         "members": members_payload,
         "mean": best_res["mean"].astype(np.float32),
         "std": best_res["std"].astype(np.float32),
         "temperature": 1.0,
         "threshold": float(ens_threshold),
-        "seq_len": int(cfg.seq_len),
-        "frame_stride": int(cfg.frame_stride),
-        "raw_dim": int(cfg.raw_dim),
-        "feature_dim": int(cfg.in_dim),
-        "pose_model": cfg.pose_model,
-        "feature_schema": cfg.feature_schema,
-        "cfg": best_artifact["cfg"],
+        "seq_len": int(eff_cfg.seq_len),
+        "frame_stride": int(eff_cfg.frame_stride),
+        "raw_dim": int(eff_cfg.raw_dim),
+        "feature_dim": int(eff_cfg.in_dim),
+        "pose_model": eff_cfg.pose_model,
+        "feature_schema": eff_cfg.feature_schema,
+        "cfg": dict(model_cfg_dict),
         "test_metrics": _clean_json(ens_test_eval["overall"]),
         "ood_metrics": _clean_json(ens_ood_metrics),
         "multiseed_summary": _clean_json({"test": test_agg, "ood": ood_agg}),
     }
-    torch.save(ens_artifact, str(ens_ckpt_path))
+    _atomic_torch_save(ens_artifact, ens_ckpt_path)
 
     # Optional End-to-End OOD + Anti-ADL evaluation across full 30 SAFER Non-Lab videos
     ood_anti_adl_best = None
@@ -732,7 +885,8 @@ def run_multiseed_experiment(
 
     report = _clean_json(
         {
-            "config": cfg.to_dict(),
+            "model_name": eff_cfg.model_name,
+            "config": eff_cfg.to_dict(),
             "best_seed": int(best_res["seed"]),
             "artifacts": {
                 "single_best": str(best_ckpt_path),
@@ -761,6 +915,219 @@ def run_multiseed_experiment(
         }
     )
 
-    report_path = out_dir / "v3_multiseed_report.json"
+    report_name = "v3_multiseed_report.json" if prefix == "fall_bilstm_v3" else f"{prefix}_report.json"
+    report_path = out_dir / report_name
     report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+
+    # Attach non-JSON runtime arrays under underscore keys for in-memory multi-arch fusion
+    report["_ens_test_probs"] = ens_test_probs
+    report["_ens_ood_probs"] = ens_ood_probs
+    report["_members_payload"] = members_payload
+    report["_test_idx"] = test_idx
     return report
+
+
+def run_multi_architecture_benchmark(
+    X_raw: np.ndarray,
+    y_all: np.ndarray,
+    groups: np.ndarray,
+    sources: np.ndarray,
+    quality: np.ndarray,
+    base_cfg: TrainConfig,
+    save_dir: str | Path,
+    arch_specs: dict[str, dict[str, Any]] | None = None,
+    ood_raw: np.ndarray | None = None,
+    ood_y: np.ndarray | None = None,
+    ood_groups: np.ndarray | None = None,
+    ood_videos: list[dict[str, Any]] | None = None,
+    device: str | torch.device = "auto",
+    verbose: bool = True,
+) -> dict[str, Any]:
+    """
+    Direction 01 + 02 + 03 SOTA Benchmark & Heterogeneous Multi-Architecture Ensemble:
+      Trains `improved_bilstm`, `stgcn`, and `skeleton_transformer` on the EXACT same
+      `StratifiedGroupKFold` outer test split, persists every seed atomically for resume,
+      fuses all trained architectures into `fall_v4_hetero_ensemble.pt`, and outputs
+      a complete ablation comparison table (Internal Test + SAFER OOD Raw + Anti-ADL).
+    """
+    out_dir = Path(save_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dev = device if isinstance(device, torch.device) else resolve_device(device)
+
+    specs = arch_specs or {
+        "improved_bilstm": {"hidden": 96, "dropout": 0.35},
+        "stgcn": {"hidden": 96, "dropout": 0.30, "model_kwargs": {"drop_path": 0.10}},
+        "skeleton_transformer": {
+            "hidden": 160,
+            "dropout": 0.30,
+            "model_kwargs": {"n_heads": 4, "num_layers": 4, "drop_path": 0.10},
+        },
+    }
+
+    per_arch_reports: dict[str, dict[str, Any]] = {}
+    arch_test_probs: list[np.ndarray] = []
+    arch_ood_probs: list[np.ndarray] = []
+    arch_weights: list[float] = []
+    all_members: list[dict[str, Any]] = []
+    all_thresholds: list[float] = []
+    test_idx_ref: np.ndarray | None = None
+
+    for arch_name, overrides in specs.items():
+        arch_cfg = copy.deepcopy(base_cfg)
+        arch_cfg.model_name = arch_name
+        if "hidden" in overrides:
+            arch_cfg.hidden = int(overrides["hidden"])
+        if "dropout" in overrides:
+            arch_cfg.dropout = float(overrides["dropout"])
+        if "lr" in overrides:
+            arch_cfg.lr = float(overrides["lr"])
+        if "model_kwargs" in overrides:
+            arch_cfg.model_kwargs = dict(overrides["model_kwargs"])
+
+        if verbose:
+            print(f"\n==================== TRAINING ARCHITECTURE: {arch_name.upper()} ====================")
+        rep = run_multiseed_experiment(
+            X_raw=X_raw,
+            y_all=y_all,
+            groups=groups,
+            sources=sources,
+            quality=quality,
+            cfg=arch_cfg,
+            save_dir=out_dir,
+            ood_raw=ood_raw,
+            ood_y=ood_y,
+            ood_groups=ood_groups,
+            ood_videos=ood_videos,
+            device=dev,
+            verbose=verbose,
+            artifact_prefix=f"fall_{arch_name}_v4",
+        )
+        per_arch_reports[arch_name] = {k: v for k, v in rep.items() if not str(k).startswith("_")}
+        test_idx_ref = rep["_test_idx"]
+
+        val_pr_mean = float(
+            np.mean([r["val_metrics"].get("pr_auc", 0.5) for r in rep["per_seed"]])
+        )
+        arch_w = max(val_pr_mean, 0.1)
+        arch_weights.append(arch_w)
+        arch_test_probs.append(rep["_ens_test_probs"])
+        if rep["_ens_ood_probs"] is not None:
+            arch_ood_probs.append(rep["_ens_ood_probs"])
+        all_thresholds.append(float(rep["ensemble_test_eval"]["overall"]["threshold"]))
+
+        # Store members weighted proportionally to architecture quality
+        arch_mems = rep["_members_payload"]
+        for m in arch_mems:
+            m_copy = dict(m)
+            m_copy["weight"] = arch_w / max(len(arch_mems), 1)
+            all_members.append(m_copy)
+
+    # Normalize heterogeneous ensemble weights
+    w_arr = np.asarray(arch_weights, dtype=np.float64)
+    w_arr = w_arr / max(float(w_arr.sum()), 1e-8)
+    total_m_w = sum(float(m["weight"]) for m in all_members)
+    for m in all_members:
+        m["weight"] = float(m["weight"]) / max(total_m_w, 1e-8)
+
+    hetero_threshold = float(np.average(all_thresholds, weights=w_arr))
+    hetero_test_probs = np.tensordot(w_arr, np.stack(arch_test_probs, axis=0), axes=([0], [0])).astype(np.float32)
+
+    assert test_idx_ref is not None
+    y_test = y_all[test_idx_ref]
+    g_test = groups[test_idx_ref]
+    s_test = sources[test_idx_ref]
+    q_test = quality[test_idx_ref]
+    hetero_test_eval = evaluate_detailed(y_test, hetero_test_probs, hetero_threshold, g_test, s_test, q_test)
+
+    hetero_ood_metrics = None
+    if arch_ood_probs and ood_y is not None and ood_groups is not None:
+        hetero_ood_probs = np.tensordot(w_arr, np.stack(arch_ood_probs, axis=0), axes=([0], [0])).astype(np.float32)
+        hetero_ood_metrics = compute_metrics_dict(ood_y, hetero_ood_probs, hetero_threshold, ood_groups)
+
+    ref_m = all_members[0]
+    hetero_ckpt_path = out_dir / "fall_v4_hetero_ensemble.pt"
+    hetero_artifact = {
+        "is_ensemble": True,
+        "model_type": "heterogeneous_ensemble",
+        "architectures": list(specs.keys()),
+        "state_dict": ref_m["state_dict"],
+        "members": all_members,
+        "mean": np.asarray(ref_m["mean"], dtype=np.float32),
+        "std": np.asarray(ref_m["std"], dtype=np.float32),
+        "temperature": 1.0,
+        "threshold": float(hetero_threshold),
+        "seq_len": int(base_cfg.seq_len),
+        "frame_stride": int(base_cfg.frame_stride),
+        "raw_dim": int(base_cfg.raw_dim),
+        "feature_dim": int(base_cfg.in_dim),
+        "pose_model": base_cfg.pose_model,
+        "feature_schema": base_cfg.feature_schema,
+        "cfg": dict(ref_m["cfg"]),
+        "test_metrics": _clean_json(hetero_test_eval["overall"]),
+        "ood_metrics": _clean_json(hetero_ood_metrics),
+    }
+    _atomic_torch_save(hetero_artifact, hetero_ckpt_path)
+
+    hetero_ood_anti_adl = None
+    if ood_videos:
+        from model import FallBiLSTMClassifier
+
+        clf_h = FallBiLSTMClassifier(hetero_ckpt_path, device=dev)
+        hetero_ood_anti_adl = evaluate_ood_with_anti_adl(ood_videos, clf_h)
+
+    comparison_rows = []
+    for arch_name, rep in per_arch_reports.items():
+        tm = rep["ensemble_test_eval"]["overall"]
+        om = rep.get("ensemble_ood_metrics") or {}
+        aa = rep.get("ood_anti_adl_ensemble") or {}
+        comparison_rows.append(
+            {
+                "model": f"{arch_name} (v4 {len(base_cfg.seeds)}-seed ens)",
+                "test_pr_auc": tm.get("pr_auc"),
+                "test_precision": tm.get("precision"),
+                "test_recall": tm.get("recall"),
+                "test_f1": tm.get("f1"),
+                "test_fp": tm.get("fp"),
+                "ood_pr_auc": om.get("pr_auc"),
+                "ood_precision": om.get("precision"),
+                "ood_recall": om.get("recall"),
+                "ood_event_recall": om.get("event_recall"),
+                "ood_anti_adl_ev_rec": aa.get("event_recall"),
+                "ood_anti_adl_spurious": aa.get("spurious_alerts_total"),
+            }
+        )
+    hm = hetero_test_eval["overall"]
+    hom = hetero_ood_metrics or {}
+    haa = hetero_ood_anti_adl or {}
+    comparison_rows.append(
+        {
+            "model": f"HETEROGENEOUS_ENSEMBLE ({len(all_members)} models)",
+            "test_pr_auc": hm.get("pr_auc"),
+            "test_precision": hm.get("precision"),
+            "test_recall": hm.get("recall"),
+            "test_f1": hm.get("f1"),
+            "test_fp": hm.get("fp"),
+            "ood_pr_auc": hom.get("pr_auc"),
+            "ood_precision": hom.get("precision"),
+            "ood_recall": hom.get("recall"),
+            "ood_event_recall": hom.get("event_recall"),
+            "ood_anti_adl_ev_rec": haa.get("event_recall"),
+            "ood_anti_adl_spurious": haa.get("spurious_alerts_total"),
+        }
+    )
+
+    summary = _clean_json(
+        {
+            "architectures": list(specs.keys()),
+            "hetero_ensemble_path": str(hetero_ckpt_path),
+            "num_total_members": len(all_members),
+            "arch_fusion_weights": {a: float(w) for a, w in zip(specs.keys(), w_arr)},
+            "comparison_table": comparison_rows,
+            "per_architecture": per_arch_reports,
+            "hetero_test_eval": hetero_test_eval,
+            "hetero_ood_metrics": hetero_ood_metrics,
+            "hetero_ood_anti_adl": hetero_ood_anti_adl,
+        }
+    )
+    (out_dir / "v4_multi_arch_benchmark.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    return summary

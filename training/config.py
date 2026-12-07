@@ -99,7 +99,13 @@ class TrainConfig:
     lr: float = 1e-3
     weight_decay: float = 1e-3
     grad_clip: float = 1.0
-    scheduler: str = "plateau"  # "plateau" | "cosine"
+    scheduler: str = "cosine"  # "cosine" | "plateau"
+    warmup_epochs: int = 2
+    use_ema: bool = True
+    ema_decay: float = 0.995
+    use_amp: bool = True
+    auto_tune_hardware: bool = False
+    checkpoint_cache_dir: str | None = None
     num_workers: int = 2
     chunk_size: int = 10000
 
@@ -125,3 +131,36 @@ class TrainConfig:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def auto_tune_config_for_gpu(cfg: TrainConfig) -> TrainConfig:
+    """
+    Adapt batch size, eval batch size, DataLoader workers, and LR to detected CUDA GPU
+    (e.g. Colab Pro L4 / A100 with >=20 GB VRAM & >=8 CPU cores vs T4 with 2 cores).
+    """
+    import copy
+    import os
+    import torch
+
+    tuned = copy.deepcopy(cfg)
+    if not torch.cuda.is_available():
+        return tuned
+
+    props = torch.cuda.get_device_properties(0)
+    vram_gb = float(props.total_memory) / (1024.0 ** 3)
+    cpu_cnt = os.cpu_count() or 2
+
+    if vram_gb >= 20.0 and cpu_cnt >= 6:
+        # Colab Pro L4 (22.5 GB, 12 vCPU) or A100 (40/80 GB, 12 vCPU)
+        if tuned.batch_size < 256:
+            scale = 256.0 / max(tuned.batch_size, 1)
+            tuned.batch_size = 256
+            tuned.lr = min(tuned.lr * float(scale ** 0.5), 2.5e-3)
+        tuned.eval_batch_size = max(tuned.eval_batch_size, 1024)
+        tuned.num_workers = min(8, max(4, cpu_cnt - 2))
+    elif vram_gb >= 14.0:
+        # Colab T4 (15 GB, 2 vCPU)
+        tuned.batch_size = max(tuned.batch_size, 128)
+        tuned.eval_batch_size = max(tuned.eval_batch_size, 512)
+        tuned.num_workers = min(4, max(2, cpu_cnt))
+    return tuned
