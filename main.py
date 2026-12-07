@@ -28,6 +28,12 @@ from anti_adl import MultiPersonFallTracker
 from config import PROJECT_DIR, SystemConfig
 from edge_runtime import load_fall_classifier
 from model import FallBiLSTMClassifier, resolve_device
+from outdoor_guard import (
+    HeavySceneGuard,
+    PreEventFrameBuffer,
+    ROIZoneManager,
+    filter_outdoor_clutter_detections,
+)
 from stream_loader import VideoStreamReader
 from telegram_alert import TelegramAlertService
 from visualizer import render_frame_overlay
@@ -120,14 +126,37 @@ class FallDetectionEngine:
         else:
             self.pose_model = YOLO(yolo_target)
 
-        # 3. Initialize per-person sliding window & Anti-ADL kinematic filter
+        # 3. Initialize per-person sliding window, Anti-ADL & Early-Plunge PIT_FALL / OCCLUDED_FALL tracker
         self.fall_tracker = MultiPersonFallTracker(
             classifier=self.classifier,
             pose_cfg=config.pose,
             bilstm_cfg=config.bilstm,
             anti_adl_cfg=config.anti_adl,
             collect_explanations=config.display.explain_hud,
+            pit_fall_cfg=config.pit_fall,
         )
+
+        # 3b. Initialize Pre-Event frame buffer, optional ROI zones, and Outdoor HeavySceneGuard (YOLOE-11L-Seg)
+        self.pre_event_buffer = PreEventFrameBuffer(
+            max_seconds=config.outdoor.pre_event_buffer_seconds,
+            sample_hz=config.outdoor.pre_event_sample_hz,
+        )
+        self.roi_manager: ROIZoneManager | None = (
+            ROIZoneManager.from_json_file(config.outdoor.roi_config_path)
+            if config.outdoor.roi_config_path
+            else None
+        )
+        self.scene_guard: HeavySceneGuard | None = None
+        if config.outdoor.scene_mode.strip().lower() == "outdoor" and config.outdoor.enable_env_model:
+            self.scene_guard = HeavySceneGuard(
+                weights=config.outdoor.env_model_weights,
+                fallback_weights=config.outdoor.env_fallback_weights,
+                device=self.device_str,
+                imgsz=config.outdoor.env_imgsz,
+                conf=config.outdoor.env_conf,
+                detect_stride=config.outdoor.env_detect_stride,
+                load_model=True,
+            )
 
         # 4. Initialize asynchronous Telegram alert service (60s per-person cooldown)
         self.alerter = TelegramAlertService(config.telegram)
@@ -300,17 +329,49 @@ class FallDetectionEngine:
                     else:
                         stream_clock = frames_processed / max(stream.fps, 1.0)
 
-                    # 1. Pose detection + multi-person ByteTrack
-                    track_ids, bboxes, kpts = self._extract_tracked_poses(frame)
-
-                    # 2. Per-person strided windowing + BiLSTM + Anti-ADL verification
-                    persons_ui, fall_events = self.fall_tracker.process_detections(
-                        track_ids=track_ids,
-                        bboxes_xyxy=bboxes,
-                        keypoints_batch=kpts,
-                        now_mono=stream_clock,
-                        now_wall=now_wall,
+                    # 0. Record pre-event frame for PIT_FALL / OCCLUDED_FALL rescue snapshots & run outdoor scene guard
+                    frame_shape = (int(frame.shape[0]), int(frame.shape[1]))
+                    self.pre_event_buffer.record(frame, stream_clock)
+                    scene_obstacles = (
+                        self.scene_guard.update_from_frame(frame, stream_clock)
+                        if self.scene_guard is not None
+                        else None
                     )
+
+                    # 1. Pose detection + multi-person ByteTrack (+ outdoor clutter / ignore ROI filter)
+                    track_ids, bboxes, kpts = self._extract_tracked_poses(frame)
+                    if (
+                        self.cfg.outdoor.scene_mode.strip().lower() == "outdoor"
+                        or self.roi_manager is not None
+                    ):
+                        track_ids, bboxes, kpts = filter_outdoor_clutter_detections(
+                            track_ids=track_ids,
+                            bboxes_xyxy=bboxes,
+                            keypoints_batch=kpts,
+                            frame_shape=frame_shape,
+                            min_person_height_px=self.cfg.outdoor.min_person_height_px,
+                            min_kpt_conf=self.cfg.pose.min_keypoint_conf,
+                            roi_manager=self.roi_manager,
+                            scene_guard=self.scene_guard,
+                        )
+
+                    # 2. Per-person strided windowing + Classifier + Anti-ADL + PIT_FALL / OCCLUDED_FALL
+                    proc_fn = self.fall_tracker.process_detections
+                    if isinstance(getattr(proc_fn, "__self__", None), MultiPersonFallTracker):
+                        persons_ui, fall_events = proc_fn(
+                            track_ids=track_ids,
+                            bboxes_xyxy=bboxes,
+                            keypoints_batch=kpts,
+                            now_mono=stream_clock,
+                            now_wall=now_wall,
+                            frame_shape=frame_shape,
+                            scene_guard=self.scene_guard,
+                            roi_manager=self.roi_manager,
+                        )
+                    else:
+                        persons_ui, fall_events = proc_fn(
+                            track_ids, bboxes, kpts, stream_clock, now_wall
+                        )
 
                     # 3. Update smoothed FPS & draw OpenCV overlay BEFORE snapshot capture
                     inst_fps = 1.0 / max(time.perf_counter() - t_frame_start, 1e-4)
@@ -331,6 +392,9 @@ class FallDetectionEngine:
                         min_kpt_conf=self.cfg.pose.min_keypoint_conf,
                         draw_skeleton=self.cfg.display.draw_skeleton,
                         show_explain_hud=self.cfg.display.explain_hud,
+                        vanished_markers=self.fall_tracker.active_vanished_markers,
+                        roi_manager=self.roi_manager,
+                        scene_obstacles=scene_obstacles,
                     )
 
                     # Lazily initialize VideoWriter on the first frame using actual frame dimensions
@@ -376,16 +440,29 @@ class FallDetectionEngine:
                     for evt in fall_events:
                         total_falls_confirmed += 1
                         self.logger.warning(
-                            "FALL CONFIRMED | Person #%d | conf=%.4f | "
-                            "vel=%.3f | dangle=%.3f | daspect=%.3f",
+                            "%s CONFIRMED | Person #%d | conf=%.4f | %s",
+                            evt.event_type,
                             evt.person_id,
                             evt.confidence,
-                            evt.kinematics.max_core_velocity,
-                            evt.kinematics.max_torso_angle_rate,
-                            evt.kinematics.max_damped_aspect_rate,
+                            evt.reason
+                            or (
+                                f"vel={evt.kinematics.max_core_velocity:.3f} "
+                                f"dangle={evt.kinematics.max_torso_angle_rate:.3f} "
+                                f"daspect={evt.kinematics.max_damped_aspect_rate:.3f}"
+                            ),
                         )
+                        alert_img = annotated
+                        if evt.event_type in ("PIT_FALL", "OCCLUDED_FALL"):
+                            alert_img = self.pre_event_buffer.compose_rescue_snapshot(
+                                current_frame=annotated,
+                                vanish_pt_xy=evt.vanish_point_xy,
+                                pre_fall_mono=evt.onset_mono,
+                                pre_fall_bbox=evt.last_bbox_xyxy,
+                                person_id=evt.person_id,
+                                event_title=evt.event_type.replace("_", " "),
+                            )
                         queued = self.alerter.trigger_alert(
-                            annotated_frame=annotated,
+                            annotated_frame=alert_img,
                             person_id=evt.person_id,
                             confidence=evt.confidence,
                             source_label=self.cfg.source_label,
@@ -393,6 +470,8 @@ class FallDetectionEngine:
                             aspect_ratio=evt.kinematics.curr_aspect,
                             timestamp_wall=evt.timestamp_wall,
                             now_mono=stream_clock,
+                            event_type=evt.event_type,
+                            extra_note=evt.reason,
                         )
                         if queued:
                             total_alerts_queued += 1
@@ -521,6 +600,35 @@ def parse_args(argv: list[str] | None = None) -> SystemConfig:
         help="Enable realtime Temporal Attention sparkline and COCO-17 joint saliency overlay on HUD.",
     )
     parser.add_argument(
+        "--scene",
+        type=str,
+        choices=["indoor", "outdoor"],
+        default=None,
+        help="Operating environment profile ('indoor' default, or 'outdoor' for Hanoi traffic guard + YOLOE-11L-Seg).",
+    )
+    parser.add_argument(
+        "--env-model",
+        type=str,
+        default=None,
+        help="Heavy outdoor scene model weights (default: yoloe-11l-seg.pt; supports yolo11l-seg.pt, rtdetr-l.pt).",
+    )
+    parser.add_argument(
+        "--no-env-model",
+        action="store_true",
+        help="Disable heavy scene segmentation model even when --scene outdoor is set.",
+    )
+    parser.add_argument(
+        "--roi-config",
+        type=str,
+        default=None,
+        help="Optional JSON path defining hazard_zones, safe_exit_zones, and ignore_zones.",
+    )
+    parser.add_argument(
+        "--disable-pit-fall",
+        action="store_true",
+        help="Disable default-on Early-Plunge PIT_FALL & OCCLUDED_FALL sudden-disappearance detection.",
+    )
+    parser.add_argument(
         "--threshold",
         type=float,
         default=None,
@@ -588,6 +696,25 @@ def parse_args(argv: list[str] | None = None) -> SystemConfig:
         cfg.bilstm.backend = args.backend
     if args.explain_hud:
         cfg.display.explain_hud = True
+    if args.scene is not None:
+        cfg.outdoor.scene_mode = args.scene
+        if args.scene == "outdoor":
+            # Auto-upgrade outdoor defaults unless explicitly overridden on CLI
+            if args.yolo_weights is None:
+                local_m = PROJECT_DIR / "yolo11m-pose.pt"
+                cfg.pose.yolo_weights = str(local_m) if local_m.exists() else "yolo11m-pose.pt"
+            if args.imgsz is None:
+                cfg.pose.imgsz = 960
+            if args.det_conf is None:
+                cfg.pose.det_conf = 0.22
+    if args.env_model is not None:
+        cfg.outdoor.env_model_weights = args.env_model
+    if args.no_env_model:
+        cfg.outdoor.enable_env_model = False
+    if args.roi_config is not None:
+        cfg.outdoor.roi_config_path = args.roi_config
+    if args.disable_pit_fall:
+        cfg.pit_fall.enabled = False
     if args.threshold is not None:
         if not np.isfinite(args.threshold) or not (0.0 < args.threshold < 1.0):
             parser.error(

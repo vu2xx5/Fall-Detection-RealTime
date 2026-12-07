@@ -125,6 +125,8 @@ class AlertPayload:
     saved_path: str | None = None
     reserved_mono: float | None = None
     prev_mono: float | None = None
+    event_type: str = "FALL"
+    extra_note: str = ""
 
 
 class TelegramAlertService:
@@ -293,6 +295,8 @@ class TelegramAlertService:
         aspect_ratio: float = 0.0,
         timestamp_wall: float | None = None,
         now_mono: float | None = None,
+        event_type: str = "FALL",
+        extra_note: str = "",
     ) -> bool:
         """
         Check the 60s per-person cooldown and asynchronously enqueue a Telegram alert.
@@ -392,6 +396,8 @@ class TelegramAlertService:
             saved_path=saved_path,
             reserved_mono=mono_now,
             prev_mono=prev_mono,
+            event_type=str(event_type or "FALL"),
+            extra_note=str(extra_note or ""),
         )
 
         # Atomically check shutdown state and enqueue under self._lock so close() cannot
@@ -432,14 +438,24 @@ class TelegramAlertService:
         safe_src = self._sanitize_md_code(payload.source_label)
 
         def _render(src_text: str) -> str:
-            return (
-                "🚨 *FALL DETECTED*\n"
-                f"• *Person ID:* `#{payload.person_id}`\n"
-                f"• *Confidence:* `{payload.confidence * 100.0:.1f}%` (`{payload.confidence:.4f}`)\n"
-                f"• *Timestamp:* `{safe_ts}`\n"
-                f"• *Source:* `{src_text}`\n"
-                f"• *Posture:* `tilt={payload.torso_angle_deg:.0f}°, aspect={payload.aspect_ratio:.2f}`"
-            )
+            if payload.event_type == "PIT_FALL":
+                header = "🚨 *FALL DETECTED — SUDDEN DROP / PIT FALL!*"
+            elif payload.event_type == "OCCLUDED_FALL":
+                header = "🚨 *FALL DETECTED — OCCLUDED COLLAPSE!*"
+            else:
+                header = "🚨 *FALL DETECTED*"
+            lines = [
+                header,
+                f"• *Person ID:* `#{payload.person_id}`",
+                f"• *Confidence:* `{payload.confidence * 100.0:.1f}%` (`{payload.confidence:.4f}`)",
+                f"• *Timestamp:* `{safe_ts}`",
+                f"• *Source:* `{src_text}`",
+                f"• *Posture:* `tilt={payload.torso_angle_deg:.0f}°, aspect={payload.aspect_ratio:.2f}`",
+            ]
+            if payload.extra_note:
+                safe_note = self._sanitize_md_code(payload.extra_note)
+                lines.append(f"• *Details:* `{safe_note}`")
+            return "\n".join(lines)
 
         caption = _render(safe_src)
         if len(caption) <= _MAX_CAPTION_LEN:

@@ -10,11 +10,11 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Deque
+from typing import Any, Deque
 
 import numpy as np
 
-from config import AntiADLConfig, BiLSTMConfig, PoseTrackingConfig
+from config import AntiADLConfig, BiLSTMConfig, PitFallConfig, PoseTrackingConfig
 from features import (
     FramePoseSample,
     WindowKinematics,
@@ -33,6 +33,8 @@ class PersonStatus( str, Enum ):
     ADL_SUPPRESSED = "ADL FILTERED"
     VERIFYING = "VERIFYING"
     FALL_CONFIRMED = "FALL DETECTED"
+    PIT_FALL_CONFIRMED = "PIT FALL DETECTED"
+    OCCLUDED_FALL_CONFIRMED = "OCCLUDED FALL"
 
 
 @dataclass
@@ -44,6 +46,46 @@ class FallConfirmationEvent:
     peak_confidence: float
     timestamp_wall: float
     kinematics: WindowKinematics
+    event_type: str = "FALL"                          # "FALL" | "PIT_FALL" | "OCCLUDED_FALL"
+    vanish_point_xy: tuple[float, float] | None = None
+    onset_mono: float | None = None
+    last_bbox_xyxy: np.ndarray | None = None
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class PlungePoint:
+    """Native-FPS trajectory sample recorded from frame 1 (bypasses 8-step warmup barrier)."""
+
+    t_mono: float
+    upper_y: float                  # Head/shoulder vertical pixel position (+Y downward)
+    hip_y: float | None
+    ankle_y: float | None
+    top_y: float
+    bot_y: float
+    cx: float
+    cy: float
+    h_px: float
+    valid_lower_count: int          # Count of visible lower-body joints (knees + ankles: 13..16)
+    valid_upper_count: int          # Count of visible upper-body joints (head + shoulders: 0..6)
+    torso_ok: bool
+    torso_angle: float
+    aspect: float
+    bbox_xyxy: np.ndarray
+
+
+@dataclass
+class VanishedAlertMarker:
+    """Persistent HUD marker highlighting where a PIT_FALL or OCCLUDED_FALL victim vanished."""
+
+    person_id: int
+    cx: float
+    cy: float
+    bbox_xyxy: np.ndarray
+    timestamp_mono: float
+    confidence: float
+    event_type: str
+    reason: str = ""
 
 
 @dataclass
@@ -108,6 +150,11 @@ class PersonTrackState:
     detail_note: str = ""
     last_attn_weights: np.ndarray | None = None
     last_joint_importance: np.ndarray | None = None
+    # High-rate native-FPS trajectory buffer for Early-Plunge PIT_FALL & OCCLUDED_FALL detection
+    plunge_samples: Deque[PlungePoint] = field(default_factory=lambda: deque(maxlen=45))
+    initial_ref_h_px: float | None = None
+    last_valid_sample: FramePoseSample | None = None
+    pit_fall_evaluated: bool = False
 
     def __post_init__(self) -> None:
         self.samples = deque(maxlen=self.seq_len)
@@ -140,12 +187,15 @@ class MultiPersonFallTracker:
         bilstm_cfg: BiLSTMConfig,
         anti_adl_cfg: AntiADLConfig,
         collect_explanations: bool = False,
+        pit_fall_cfg: PitFallConfig | None = None,
     ) -> None:
         self.classifier = classifier
         self.pose_cfg = pose_cfg
         self.bilstm_cfg = bilstm_cfg
         self.anti_adl_cfg = anti_adl_cfg
+        self.pit_fall_cfg = pit_fall_cfg if pit_fall_cfg is not None else PitFallConfig()
         self.collect_explanations = bool(collect_explanations)
+        self.active_vanished_markers: list[VanishedAlertMarker] = []
 
         self.seq_len = classifier.meta.seq_len
         self.frame_stride = classifier.meta.frame_stride
@@ -1226,6 +1276,334 @@ class MultiPersonFallTracker:
         self.tracks[new_raw_id] = inherited
         return inherited
 
+    def _record_plunge_point(
+        self, track: PersonTrackState, sample: FramePoseSample, bbox: np.ndarray, now_mono: float
+    ) -> None:
+        """Record a high-rate trajectory point on EVERY valid frame (even during Warmup!)."""
+        kpts = sample.kpts_px
+        vm = sample.valid_mask
+        upper_idxs = [i for i in (0, 1, 2, 3, 4, 5, 6) if vm[i]]
+        hip_idxs = [i for i in (11, 12) if vm[i]]
+        ank_idxs = [i for i in (15, 16) if vm[i]]
+        lower_cnt = int(vm[[13, 14, 15, 16]].sum())
+        upper_cnt = len(upper_idxs)
+
+        if upper_idxs:
+            upper_y = float(np.mean(kpts[upper_idxs, 1]))
+        else:
+            upper_y = float(bbox[1])
+        hip_y = float(np.mean(kpts[hip_idxs, 1])) if hip_idxs else None
+        ankle_y = float(np.mean(kpts[ank_idxs, 1])) if ank_idxs else None
+        cx = 0.5 * float(bbox[0] + bbox[2])
+        cy = 0.5 * float(bbox[1] + bbox[3])
+
+        pt = PlungePoint(
+            t_mono=float(now_mono),
+            upper_y=upper_y,
+            hip_y=hip_y,
+            ankle_y=ankle_y,
+            top_y=float(bbox[1]),
+            bot_y=float(bbox[3]),
+            cx=cx,
+            cy=cy,
+            h_px=float(max(sample.h_px, float(bbox[3] - bbox[1]), 1.0)),
+            valid_lower_count=lower_cnt,
+            valid_upper_count=upper_cnt,
+            torso_ok=sample.torso_ok,
+            torso_angle=sample.torso_angle,
+            aspect=sample.aspect,
+            bbox_xyxy=bbox.copy(),
+        )
+        track.plunge_samples.append(pt)
+        track.last_valid_sample = sample
+        if track.initial_ref_h_px is None and pt.h_px >= 20.0:
+            track.initial_ref_h_px = pt.h_px
+        elif track.initial_ref_h_px is not None and pt.h_px > track.initial_ref_h_px and sample.aspect < 0.75:
+            track.initial_ref_h_px = 0.7 * track.initial_ref_h_px + 0.3 * pt.h_px
+
+    def _is_border_walkout(
+        self,
+        win: list[PlungePoint],
+        frame_shape: tuple[int, int] | None,
+        dy_head_norm: float,
+        dx_net_norm: float,
+        peak_vy: float,
+    ) -> bool:
+        """Return True if the person exited cleanly across a frame boundary rather than dropping inside."""
+        if frame_shape is None or len(win) < 2:
+            return False
+        h_img, w_img = int(frame_shape[0]), int(frame_shape[1])
+        if h_img <= 0 or w_img <= 0:
+            return False
+        margin_x = self.pit_fall_cfg.border_exit_margin_ratio * w_img
+        margin_y = self.pit_fall_cfg.border_exit_margin_ratio * h_img
+        last_p = win[-1]
+        first_p = win[0]
+        x1, y1, x2, y2 = [float(v) for v in last_p.bbox_xyxy]
+
+        # Left / right / top boundary exit
+        if (x1 <= margin_x and last_p.cx <= first_p.cx) or (
+            x2 >= (w_img - margin_x) and last_p.cx >= first_p.cx
+        ):
+            return True
+        if y1 <= margin_y and last_p.upper_y <= first_p.upper_y:
+            return True
+        # Bottom boundary walk-out: reject calm downward walk-outs, preserve rapid head plunges well inside frame
+        if y2 >= (h_img - margin_y) and (
+            y1 >= (h_img - 2.5 * margin_y) or peak_vy < self.pit_fall_cfg.min_downward_speed_body_per_sec
+        ):
+            return True
+        return False
+
+    def _evaluate_vanished_tracks(
+        self,
+        active_raw_ids: set[int],
+        active_upright_centers: list[tuple[float, float, float]],
+        eff_mono: float,
+        now_wall: float,
+        frame_shape: tuple[int, int] | None,
+        scene_guard: Any | None,
+        roi_manager: Any | None,
+    ) -> list[FallConfirmationEvent]:
+        """
+        Inspect absent (vanished) tracks for:
+          - Branch 2 (`PIT_FALL`): rapid vertical plunge or bottom-up sink (even before Warmup=8!)
+          - Branch 3 (`OCCLUDED_FALL`): severe fall onset disappearing behind/under a static car or table
+        Protected by 4 anti-FP guards: border exit, safe_exit ROI, moving vehicle occlusion,
+        and horizontal boarding into a parked car's upper cabin.
+        """
+        cfg = self.pit_fall_cfg
+        if not cfg.enabled:
+            return []
+
+        emitted: list[FallConfirmationEvent] = []
+        for raw_id, track in list(self.tracks.items()):
+            if raw_id in active_raw_ids or track.fall_confirmed or track.pit_fall_evaluated:
+                continue
+            if len(track.plunge_samples) < cfg.min_samples_for_plunge or track.last_bbox_xyxy is None:
+                continue
+
+            vanish_dt = eff_mono - track.last_seen_time
+            if vanish_dt < min(cfg.vanish_confirm_seconds, cfg.hazard_vanish_confirm_seconds):
+                continue
+
+            last_p = track.plunge_samples[-1]
+            vanish_pt = (last_p.cx, last_p.bot_y)
+            hazard_name = (
+                roi_manager.match_hazard_zone(vanish_pt, frame_shape) if roi_manager is not None else None
+            )
+            if hazard_name is None and scene_guard is not None:
+                hazard_name = scene_guard.is_in_dynamic_hazard(vanish_pt)
+            in_hazard = hazard_name is not None
+
+            # Gather trajectory tail within plunge_window_seconds before last_seen_time
+            cutoff_t = last_p.t_mono - cfg.plunge_window_seconds
+            win = [p for p in track.plunge_samples if p.t_mono >= cutoff_t]
+            if len(win) < cfg.min_samples_for_plunge:
+                win = list(track.plunge_samples)[-max(cfg.min_samples_for_plunge, 4) :]
+            if len(win) < cfg.min_samples_for_plunge:
+                continue
+
+            first_p = win[0]
+            ref_h = max(
+                track.ref_standing_h_px or 0.0,
+                track.ref_upper_h_px or 0.0,
+                track.initial_ref_h_px or 0.0,
+                max(p.h_px for p in win),
+                20.0,
+            )
+
+            dy_head = (last_p.upper_y - first_p.upper_y) / ref_h
+            dx_net = abs(last_p.cx - first_p.cx) / ref_h
+            dt_span = max(last_p.t_mono - first_p.t_mono, 0.05)
+
+            # Peak downward velocity (body-heights / second) across consecutive pairs in tail
+            peak_vy = dy_head / dt_span
+            for j in range(1, len(win)):
+                dt_j = win[j].t_mono - win[j - 1].t_mono
+                if dt_j > 0.01:
+                    vy_j = ((win[j].upper_y - win[j - 1].upper_y) / ref_h) / dt_j
+                    if vy_j > peak_vy:
+                        peak_vy = vy_j
+
+            hip_pts = [p for p in win if p.hip_y is not None]
+            dy_hip = (
+                ((hip_pts[-1].hip_y - hip_pts[0].hip_y) / ref_h)
+                if len(hip_pts) >= 2 and hip_pts[0].hip_y is not None and hip_pts[-1].hip_y is not None
+                else 0.0
+            )
+            ank_pts = [p for p in win if p.ankle_y is not None]
+            dy_ankle = (
+                ((ank_pts[-1].ankle_y - ank_pts[0].ankle_y) / ref_h)
+                if len(ank_pts) >= 2 and ank_pts[0].ankle_y is not None and ank_pts[-1].ankle_y is not None
+                else 0.0
+            )
+
+            # --- 4 Safety Guards shared across Branch 2 & Branch 3 ---
+            if self._is_border_walkout(win, frame_shape, dy_head, dx_net, peak_vy):
+                continue
+            if roi_manager is not None and roi_manager.match_safe_exit(vanish_pt, frame_shape) is not None:
+                track.pit_fall_evaluated = True
+                continue
+            if scene_guard is not None and scene_guard.is_occluded_by_moving_vehicle(
+                last_p.bbox_xyxy, track.last_seen_time, eff_mono
+            ):
+                track.pit_fall_evaluated = True
+                continue
+            if scene_guard is not None and scene_guard.is_boarding_parked_vehicle(
+                last_p.bbox_xyxy, last_p.upper_y, dy_head, dx_net
+            ):
+                track.pit_fall_evaluated = True
+                continue
+
+            # If an upright person is standing right on the vanish spot now, person likely reappeared
+            reappeared_upright_nearby = any(
+                float(np.hypot(ucx - last_p.cx, ucy - last_p.cy)) <= 0.55 * max(ref_h, uscale)
+                for (ucx, ucy, uscale) in active_upright_centers
+            )
+            if reappeared_upright_nearby:
+                continue
+
+            # --- Branch 2: PIT_FALL (Vertical Free-Fall or Bottom-Up Sink into Sewer/Pit) ---
+            req_vanish_pit = cfg.hazard_vanish_confirm_seconds if in_hazard else cfg.vanish_confirm_seconds
+            req_head_drop = cfg.hazard_head_drop_ratio if in_hazard else cfg.min_head_drop_ratio
+            req_hip_drop = (0.8 * cfg.min_hip_drop_ratio) if in_hazard else cfg.min_hip_drop_ratio
+
+            vert_dominant = dy_head >= cfg.min_vertical_dominance * max(dx_net, 0.05)
+            fast_plunge = peak_vy >= (
+                0.85 * cfg.min_downward_speed_body_per_sec if in_hazard else cfg.min_downward_speed_body_per_sec
+            )
+            whole_body_drop = (
+                dy_head >= req_head_drop
+                and dy_hip >= req_hip_drop
+                and dy_ankle >= cfg.min_ankle_drop_ratio
+            )
+            first_hip_y = hip_pts[0].hip_y if hip_pts else (first_p.top_y + 0.50 * first_p.h_px)
+            bottom_up_sink = (
+                first_p.valid_lower_count >= 2
+                and last_p.valid_lower_count == 0
+                and last_p.valid_upper_count >= 1
+                and dy_head >= req_head_drop
+                and first_hip_y is not None
+                and last_p.upper_y >= (first_hip_y - 0.10 * ref_h)
+            )
+
+            event_type: str | None = None
+            reason = ""
+            conf_score = 0.0
+
+            if vanish_dt >= req_vanish_pit and vert_dominant and fast_plunge and (whole_body_drop or bottom_up_sink):
+                event_type = "PIT_FALL"
+                mode_tag = "bottom-up sink" if bottom_up_sink else "vertical free-fall"
+                hz_tag = f" in {hazard_name}" if hazard_name else ""
+                reason = f"Sudden {mode_tag}{hz_tag} (drop={dy_head:.2f}H, vy={peak_vy:.2f}H/s)"
+                conf_score = float(np.clip(max(track.peak_event_prob, track.last_prob, 0.85), 0.75, 0.99))
+
+            # --- Branch 3: OCCLUDED_FALL (Severe fall collapse vanishing under parked car / table) ---
+            # When HeavySceneGuard confirms a static obstacle (parked car / table) at the vanish spot,
+            # confirm quickly at `occluded_collapse_confirm_seconds` (1.5s). Without a confirmed static
+            # occluder, wait past `blur_fall_relink_seconds` (3.5s) so normal motion-blur ID-switch
+            # reappearance can relink via Path B before emitting a vanished OCCLUDED_FALL alert.
+            static_obs = (
+                scene_guard.find_static_occluder(last_p.bbox_xyxy)
+                if scene_guard is not None
+                else None
+            )
+            req_vanish_occ = (
+                cfg.occluded_collapse_confirm_seconds
+                if static_obs is not None
+                else max(
+                    cfg.occluded_collapse_confirm_seconds,
+                    self.pose_cfg.blur_fall_relink_seconds + 0.15,
+                )
+            )
+            if event_type is None and vanish_dt >= req_vanish_occ:
+                last_s = track.last_valid_sample
+                if last_s is not None and not last_s.is_noisy_or_occluded:
+                    had_impulse_near_vanish = (
+                        (track.last_seen_time - track.last_impulse_time) <= self.anti_adl_cfg.impulse_memory_seconds
+                    )
+                    had_severe_onset = track.verifying_post_impact or (
+                        track.last_prob >= self.threshold and had_impulse_near_vanish
+                    )
+                    last_is_horiz = self._is_horizontal_posture(last_s, track)
+                    last_is_upright = self._is_upright_posture(last_s, track)
+                    upright_legs_guard = (
+                        last_s.leg_ok
+                        and last_s.leg_angle < 0.65
+                        and last_s.leg_dy_ratio >= 0.42
+                        and last_s.leg_dy_scale_ratio >= 0.38
+                    )
+                    severe_tilt = last_s.torso_ok and last_s.torso_angle >= cfg.occluded_collapse_min_torso_rad
+                    hip_dropped = dy_hip >= cfg.occluded_collapse_min_hip_drop_ratio or last_is_horiz
+
+                    if (
+                        had_severe_onset
+                        and not last_is_upright
+                        and not upright_legs_guard
+                        and (last_is_horiz or severe_tilt)
+                        and hip_dropped
+                    ):
+                        obs_desc = (
+                            f" under/behind {static_obs.label}" if static_obs is not None else " behind obstacle"
+                        )
+                        event_type = "OCCLUDED_FALL"
+                        reason = f"Collapsed{obs_desc} & vanished ({vanish_dt:.1f}s)"
+                        conf_score = float(np.clip(max(track.peak_event_prob, track.last_prob, 0.80), 0.70, 0.99))
+
+            if event_type is not None:
+                track.fall_confirmed = True
+                track.pit_fall_evaluated = True
+                track.fall_confirmed_time = eff_mono
+                track.peak_event_prob = max(track.peak_event_prob, conf_score)
+                track.status = (
+                    PersonStatus.PIT_FALL_CONFIRMED
+                    if event_type == "PIT_FALL"
+                    else PersonStatus.OCCLUDED_FALL_CONFIRMED
+                )
+                track.detail_note = reason
+
+                kin = track.last_kinematics or WindowKinematics(
+                    max_core_velocity=float(peak_vy / 15.0),
+                    max_downward_velocity=float(peak_vy / 15.0),
+                    max_torso_angle_rate=0.0,
+                    max_raw_aspect_rate=0.0,
+                    max_damped_aspect_rate=0.0,
+                    curr_aspect=last_p.aspect,
+                    curr_torso_angle=last_p.torso_angle,
+                    curr_torso_dy=0.0,
+                    curr_torso_ok=last_p.torso_ok,
+                    curr_h_px=last_p.h_px,
+                )
+                onset_mono = float(first_p.t_mono)
+                self.active_vanished_markers.append(
+                    VanishedAlertMarker(
+                        person_id=track.person_id,
+                        cx=last_p.cx,
+                        cy=last_p.cy,
+                        bbox_xyxy=last_p.bbox_xyxy.copy(),
+                        timestamp_mono=eff_mono,
+                        confidence=conf_score,
+                        event_type=event_type,
+                        reason=reason,
+                    )
+                )
+                emitted.append(
+                    FallConfirmationEvent(
+                        person_id=track.person_id,
+                        confidence=conf_score,
+                        peak_confidence=conf_score,
+                        timestamp_wall=now_wall,
+                        kinematics=kin,
+                        event_type=event_type,
+                        vanish_point_xy=(last_p.cx, last_p.cy),
+                        onset_mono=onset_mono,
+                        last_bbox_xyxy=first_p.bbox_xyxy.copy(),
+                        reason=reason,
+                    )
+                )
+        return emitted
+
     def process_detections(
         self,
         track_ids: np.ndarray,
@@ -1233,6 +1611,9 @@ class MultiPersonFallTracker:
         keypoints_batch: np.ndarray,
         now_mono: float,
         now_wall: float,
+        frame_shape: tuple[int, int] | None = None,
+        scene_guard: Any | None = None,
+        roi_manager: Any | None = None,
     ) -> tuple[list[PersonRenderInfo], list[FallConfirmationEvent]]:
         """
         Process all tracked persons in the current video frame.
@@ -1256,6 +1637,7 @@ class MultiPersonFallTracker:
         pending_eval: list[tuple[PersonTrackState, FramePoseSample, np.ndarray]] = []
         pending_render_idx: list[int] = []
         active_raw_ids = {int(tid) for tid in track_ids}
+        active_upright_centers: list[tuple[float, float, float]] = []
 
         # Deduplicate same-frame duplicate raw_pid entries by keeping highest-quality keypoints
         dedup_indices: dict[int, tuple[int, FramePoseSample]] = {}
@@ -1362,6 +1744,42 @@ class MultiPersonFallTracker:
                         status=shown_status,
                         probability=track.last_prob,
                         detail_note=note,
+                    )
+                )
+                continue
+
+            # Record native-FPS trajectory point BEFORE warmup check so PIT_FALL catches
+            # rapid vertical drops even when the person just appeared (< 8 warmup steps!).
+            self._record_plunge_point(track, sample, bbox, eff_mono)
+            if self._is_upright_posture(sample, track):
+                active_upright_centers.append(
+                    (
+                        0.5 * float(bbox[0] + bbox[2]),
+                        0.5 * float(bbox[1] + bbox[3]),
+                        max(float(bbox[2] - bbox[0]), float(bbox[3] - bbox[1]), 1.0),
+                    )
+                )
+
+            # Hanoi two-wheeler guard: if person is actively riding a moving motorcycle/scooter
+            # upright (NOT collapsed horizontally on the road), suppress false ADL triggers.
+            if scene_guard is not None and scene_guard.is_active_two_wheeler_rider(
+                bbox,
+                torso_angle_rad=sample.torso_angle if sample.torso_ok else 0.0,
+                is_horizontal=self._is_horizontal_posture(sample, track),
+            ):
+                track.consecutive_pos_windows = 0
+                track.verifying_post_impact = False
+                track.last_impulse_time = -1e9
+                track.status = PersonStatus.NORMAL
+                track.detail_note = "Rider"
+                render_items.append(
+                    PersonRenderInfo(
+                        person_id=pid,
+                        bbox_xyxy=bbox,
+                        keypoints=kpts,
+                        status=track.status,
+                        probability=0.0,
+                        detail_note=track.detail_note,
                     )
                 )
                 continue
@@ -1517,6 +1935,27 @@ class MultiPersonFallTracker:
                 if self.collect_explanations:
                     render_items[r_idx].attn_weights = track.last_attn_weights
                     render_items[r_idx].joint_importance = track.last_joint_importance
+
+        # 3b. Evaluate vanished tracks for Branch 2 (`PIT_FALL`) & Branch 3 (`OCCLUDED_FALL`)
+        vanished_events = self._evaluate_vanished_tracks(
+            active_raw_ids=active_raw_ids,
+            active_upright_centers=active_upright_centers,
+            eff_mono=eff_mono,
+            now_wall=now_wall,
+            frame_shape=frame_shape,
+            scene_guard=scene_guard,
+            roi_manager=roi_manager,
+        )
+        if vanished_events:
+            confirmed_falls.extend(vanished_events)
+
+        # Prune expired vanished HUD markers
+        if self.active_vanished_markers:
+            self.active_vanished_markers = [
+                m
+                for m in self.active_vanished_markers
+                if (eff_mono - m.timestamp_mono) <= self.pit_fall_cfg.marker_display_seconds
+            ]
 
         # 4. Garbage-collect stale tracks that left camera view (recording evicted canonical
         #    IDs so distinct newly entering people never inherit another person's cooldown)

@@ -5,12 +5,12 @@ per-person fall probabilities, Anti-ADL status badges, and system telemetry HUD.
 
 from __future__ import annotations
 
-from typing import Sequence
+from typing import Any, Sequence
 
 import cv2
 import numpy as np
 
-from anti_adl import PersonRenderInfo, PersonStatus
+from anti_adl import PersonRenderInfo, PersonStatus, VanishedAlertMarker
 
 # Standard COCO-17 skeleton limb pairs (0-indexed)
 COCO_SKELETON_EDGES: tuple[tuple[int, int], ...] = (
@@ -31,6 +31,8 @@ STATUS_COLORS: dict[PersonStatus, tuple[int, int, int]] = {
     PersonStatus.ADL_SUPPRESSED: (230, 185, 40),   # Cyan-amber (filtered ADL)
     PersonStatus.VERIFYING: (0, 165, 255),         # Orange
     PersonStatus.FALL_CONFIRMED: (35, 35, 245),    # Bright red
+    PersonStatus.PIT_FALL_CONFIRMED: (20, 20, 255),
+    PersonStatus.OCCLUDED_FALL_CONFIRMED: (20, 45, 255),
 }
 
 
@@ -187,6 +189,53 @@ def _fit_text_to_width(
     return text[:lo] + ellipsis
 
 
+def _draw_roi_and_obstacles(
+    canvas: np.ndarray,
+    roi_manager: Any | None,
+    scene_obstacles: Sequence[Any] | None,
+) -> None:
+    """Draw optional ROI polygons and HeavySceneGuard obstacle masks onto canvas."""
+    h_img, w_img = canvas.shape[:2]
+    if roi_manager is not None:
+        for zone_list, color in (
+            (getattr(roi_manager, "hazard_zones", ()), (30, 80, 255)),
+            (getattr(roi_manager, "safe_exit_zones", ()), (235, 175, 45)),
+        ):
+            for z in zone_list:
+                pts = np.column_stack(
+                    [z.points_norm[:, 0] * w_img, z.points_norm[:, 1] * h_img]
+                ).astype(np.int32)
+                if len(pts) >= 3:
+                    cv2.polylines(canvas, [pts.reshape(-1, 1, 2)], True, color, 2, cv2.LINE_AA)
+                    tx, ty = int(pts[0, 0]), max(16, int(pts[0, 1]) - 6)
+                    cv2.putText(
+                        canvas, z.name, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1, cv2.LINE_AA
+                    )
+
+    if scene_obstacles:
+        for obs in scene_obstacles:
+            cat = getattr(obs, "category", "")
+            is_mov = bool(getattr(obs, "is_moving", False))
+            if cat == "hazard":
+                col = (0, 110, 255)
+            elif cat == "vehicle":
+                col = (240, 180, 40) if is_mov else (150, 150, 150)
+            elif cat == "two_wheeler":
+                col = (200, 140, 60)
+            else:
+                col = (130, 130, 130)
+
+            poly = getattr(obs, "mask_polygon", None)
+            if poly is not None and len(poly) >= 3:
+                pts = np.asarray(poly, dtype=np.int32).reshape(-1, 1, 2)
+                cv2.polylines(canvas, [pts], True, col, 2 if cat == "hazard" else 1, cv2.LINE_AA)
+            else:
+                bb = getattr(obs, "bbox_xyxy", None)
+                if bb is not None and len(bb) >= 4:
+                    x1, y1, x2, y2 = [int(round(float(v))) for v in bb[:4]]
+                    cv2.rectangle(canvas, (x1, y1), (x2, y2), col, 1, cv2.LINE_AA)
+
+
 def render_frame_overlay(
     frame: np.ndarray,
     persons: Sequence[PersonRenderInfo],
@@ -198,6 +247,9 @@ def render_frame_overlay(
     min_kpt_conf: float = 0.20,
     draw_skeleton: bool = True,
     show_explain_hud: bool = False,
+    vanished_markers: Sequence[VanishedAlertMarker] | None = None,
+    roi_manager: Any | None = None,
+    scene_obstacles: Sequence[Any] | None = None,
 ) -> np.ndarray:
     """
     Render bounding boxes, skeletons, probability meters, status badges, and HUD
@@ -214,11 +266,19 @@ def render_frame_overlay(
     safe_thr_clamped = float(np.clip(safe_thr, 0.0, 1.0))
     safe_fps = float(fps) if np.isfinite(fps) else 0.0
     any_fall_confirmed = False
+    vanished_banner: str | None = None
+
+    if roi_manager is not None or scene_obstacles:
+        _draw_roi_and_obstacles(canvas, roi_manager, scene_obstacles)
 
     for person in persons:
         color = STATUS_COLORS.get(person.status, (70, 205, 70))
-        is_fall = person.status == PersonStatus.FALL_CONFIRMED
-        if is_fall:
+        is_fall = person.status in (
+            PersonStatus.FALL_CONFIRMED,
+            PersonStatus.PIT_FALL_CONFIRMED,
+            PersonStatus.OCCLUDED_FALL_CONFIRMED,
+        )
+        if person.status == PersonStatus.FALL_CONFIRMED:
             any_fall_confirmed = True
 
         if draw_skeleton:
@@ -301,20 +361,61 @@ def render_frame_overlay(
             cv2.LINE_AA,
         )
 
-    # Top-right red alert banner if any person is in confirmed fall state
+    # Render red target crosshairs for PIT_FALL / OCCLUDED_FALL vanished victims
+    if vanished_markers:
+        for mk in vanished_markers:
+            any_fall_confirmed = True
+            vanished_banner = (
+                "ALERT: PIT FALL"
+                if mk.event_type == "PIT_FALL"
+                else "ALERT: OCCLUDED FALL"
+            )
+            vx = max(0, min(w_img - 1, int(round(float(mk.cx)))))
+            vy = max(0, min(h_img - 1, int(round(float(mk.cy)))))
+            cv2.circle(canvas, (vx, vy), 24, (25, 25, 245), 3, cv2.LINE_AA)
+            cv2.circle(canvas, (vx, vy), 6, (25, 25, 245), -1, cv2.LINE_AA)
+            cv2.line(canvas, (max(0, vx - 32), vy), (min(w_img - 1, vx + 32), vy), (255, 255, 255), 2)
+            cv2.line(canvas, (vx, max(0, vy - 32)), (vx, min(h_img - 1, vy + 32)), (255, 255, 255), 2)
+            tag = f"ID #{mk.person_id} | {mk.event_type}"
+            (tw, th), bl = cv2.getTextSize(tag, cv2.FONT_HERSHEY_SIMPLEX, 0.50, 1)
+            pill_x1 = max(4, min(w_img - tw - 12, vx - tw // 2 - 5))
+            pill_y2 = max(th + bl + 8, vy - 44)
+            pill_y1 = max(0, pill_y2 - th - bl - 6)
+            cv2.rectangle(canvas, (pill_x1, pill_y1), (min(w_img - 1, pill_x1 + tw + 10), pill_y2), (25, 25, 225), -1)
+            cv2.rectangle(canvas, (pill_x1, pill_y1), (min(w_img - 1, pill_x1 + tw + 10), pill_y2), (255, 255, 255), 1)
+            cv2.putText(
+                canvas,
+                tag,
+                (pill_x1 + 5, pill_y2 - bl - 3),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.50,
+                (255, 255, 255),
+                1,
+                cv2.LINE_AA,
+            )
+
+    # Top-right red alert banner if any person is in confirmed fall state (auto-fit right of HUD)
+    hud_w, hud_h = min(410, max(240, w_img - 260)), 74
     if any_fall_confirmed:
-        banner_text = "ALERT: FALL CONFIRMED"
+        banner_text = vanished_banner or "ALERT: FALL CONFIRMED"
         font = cv2.FONT_HERSHEY_DUPLEX
-        (bw, bh), _ = cv2.getTextSize(banner_text, font, 0.75, 2)
-        bx1 = max(10, w_img - bw - 30)
+        b_scale = 0.72
+        (bw, bh), _ = cv2.getTextSize(banner_text, font, b_scale, 2)
+        avail_right = max(120, w_img - (8 + hud_w) - 36)
+        if bw > avail_right:
+            b_scale = max(0.48, b_scale * (avail_right / float(bw)))
+            (bw, bh), _ = cv2.getTextSize(banner_text, font, b_scale, 2)
+        bx1 = max(8 + hud_w + 8, w_img - bw - 26)
+        if bx1 + bw + 12 >= w_img:
+            bx1 = max(10, w_img - bw - 22)
         cv2.rectangle(canvas, (bx1, 10), (w_img - 10, 24 + bh), (25, 25, 230), -1)
         cv2.rectangle(canvas, (bx1, 10), (w_img - 10, 24 + bh), (255, 255, 255), 2)
         cv2.putText(
             canvas,
             banner_text,
-            (bx1 + 10, 17 + bh),
+            (bx1 + 8, 17 + bh),
             font,
-            0.75,
+            b_scale,
             (255, 255, 255),
             2,
             cv2.LINE_AA,
@@ -326,7 +427,6 @@ def render_frame_overlay(
         f"Source: {source_label} | Thr: {safe_thr:.4f}",
         f"Telegram: {telegram_status}",
     ]
-    hud_w, hud_h = 410, 74
     hud_x2 = min(w_img - 1, 8 + hud_w)
     hud_y2 = min(h_img - 1, 8 + hud_h)
     roi = canvas[8 : min(h_img, 8 + hud_h), 8 : min(w_img, 8 + hud_w)]

@@ -191,6 +191,64 @@ class AntiADLConfig:
 
 
 @dataclass
+class PitFallConfig:
+    """
+    Early-Plunge Vertical Drop (`PIT_FALL`) & Post-Collapse Static Occlusion (`OCCLUDED_FALL`)
+    detector settings — enabled by default for both indoor rooms and outdoor streets.
+
+    Runs at native camera FPS from the 3rd valid frame (~0.10-0.20s, bypassing the 8-step
+    BiLSTM warmup barrier) to catch drivers stepping out of vehicles into open sewers/pits
+    and violent falls disappearing beneath parked cars or stationary tables.
+    """
+
+    enabled: bool = True
+    min_samples_for_plunge: int = 3
+    plunge_window_seconds: float = 0.80
+    # Whole-body vertical drop / bottom-up sink thresholds (in body-height ratios)
+    min_head_drop_ratio: float = 0.42
+    min_hip_drop_ratio: float = 0.30
+    min_ankle_drop_ratio: float = 0.18
+    min_downward_speed_body_per_sec: float = 1.35
+    min_vertical_dominance: float = 1.25
+    # Disappearance persistence windows before firing emergency alert
+    vanish_confirm_seconds: float = 1.20
+    hazard_vanish_confirm_seconds: float = 0.80
+    hazard_head_drop_ratio: float = 0.34
+    # Branch 3: Violent collapse disappearing behind/under static car or table
+    occluded_collapse_confirm_seconds: float = 1.40
+    occluded_collapse_min_torso_rad: float = 0.92  # ~53 deg (safely blocks 42 deg crouch traps)
+    occluded_collapse_min_hip_drop_ratio: float = 0.25
+    # Border exit guard margin (fraction of frame width/height)
+    border_exit_margin_ratio: float = 0.04
+    # How long to keep the red target marker visible on HUD after disappearance
+    marker_display_seconds: float = 8.0
+
+
+@dataclass
+class OutdoorConfig:
+    """
+    Hanoi Urban Traffic & Outdoor Environment Protection settings (`--scene outdoor`).
+
+    Uses Open-Vocabulary Pixel Segmentation (`YOLOE-11L-Seg` by default; pluggable with
+    `yolo11l-seg.pt`, `rtdetr-l.pt`, `yolov8l-worldv2.pt`) to separate moving vs static
+    vehicles, filter Hanoi motorcycles/scooters, filter animals/trees, and auto-detect
+    open manholes / road pits as Dynamic Hazard Zones.
+    """
+
+    scene_mode: str = "indoor"                  # "indoor" | "outdoor"
+    enable_env_model: bool = True               # Activated when scene_mode == "outdoor"
+    env_model_weights: str = "yoloe-11l-seg.pt"
+    env_fallback_weights: str = "yolo11l-seg.pt"
+    env_detect_stride: int = 3
+    env_imgsz: int = 640
+    env_conf: float = 0.25
+    min_person_height_px: float = 24.0
+    roi_config_path: str | None = None
+    pre_event_buffer_seconds: float = 3.5
+    pre_event_sample_hz: float = 5.0
+
+
+@dataclass
 class TelegramConfig:
     """Asynchronous Telegram notification & per-person cooldown settings."""
 
@@ -227,6 +285,8 @@ class SystemConfig:
     pose: PoseTrackingConfig = field(default_factory=PoseTrackingConfig)
     bilstm: BiLSTMConfig = field(default_factory=BiLSTMConfig)
     anti_adl: AntiADLConfig = field(default_factory=AntiADLConfig)
+    pit_fall: PitFallConfig = field(default_factory=PitFallConfig)
+    outdoor: OutdoorConfig = field(default_factory=OutdoorConfig)
     telegram: TelegramConfig = field(default_factory=TelegramConfig)
     display: DisplayConfig = field(default_factory=DisplayConfig)
 

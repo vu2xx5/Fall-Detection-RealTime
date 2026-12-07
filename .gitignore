@@ -34,11 +34,15 @@ outputs/
 *.avi
 *.mov
 
-# Optional larger Ultralytics pose weights (keep base yolo11n-pose.pt tracked)
+# Optional larger Ultralytics pose & outdoor scene weights (keep base yolo11n-pose.pt tracked)
 yolo11s-pose.pt
 yolo11m-pose.pt
 yolo11l-pose.pt
 yolo11x-pose.pt
+yoloe-*.pt
+yolo11*-seg.pt
+rtdetr-*.pt
+yolov8*-world*.pt
 
 # Generated edge deployment artifacts (reproducible via export_edge.py)
 *.onnx
