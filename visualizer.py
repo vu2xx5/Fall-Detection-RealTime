@@ -25,7 +25,7 @@ COCO_SKELETON_EDGES: tuple[tuple[int, int], ...] = (
 
 # BGR color palette by PersonStatus
 STATUS_COLORS: dict[PersonStatus, tuple[int, int, int]] = {
-    PersonStatus.WARMUP: (180, 180, 180),          # Light gray
+    PersonStatus.WARMUP: (70, 205, 70),            # Green (legacy alias -> TRACKING)
     PersonStatus.NORMAL: (70, 205, 70),            # Green
     PersonStatus.OCCLUDED: (130, 130, 130),        # Muted gray
     PersonStatus.ADL_SUPPRESSED: (230, 185, 40),   # Cyan-amber (filtered ADL)

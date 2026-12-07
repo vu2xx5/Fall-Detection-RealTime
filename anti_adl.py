@@ -27,7 +27,7 @@ from model import FallBiLSTMClassifier
 
 
 class PersonStatus( str, Enum ):
-    WARMUP = "WARMUP"
+    WARMUP = "TRACKING"
     NORMAL = "NORMAL"
     OCCLUDED = "OCCLUDED"
     ADL_SUPPRESSED = "ADL FILTERED"
@@ -146,7 +146,7 @@ class PersonTrackState:
     fall_confirmed_time: float = -1e9
     recovery_upright_streak: int = 0
 
-    status: PersonStatus = PersonStatus.WARMUP
+    status: PersonStatus = PersonStatus.NORMAL
     detail_note: str = ""
     last_attn_weights: np.ndarray | None = None
     last_joint_importance: np.ndarray | None = None
@@ -1863,8 +1863,10 @@ class MultiPersonFallTracker:
                 self._update_standing_reference(track, sample)
 
             if len(track.samples) < self.min_warmup:
-                track.status = PersonStatus.WARMUP
-                track.detail_note = f"{len(track.samples)}/{self.min_warmup}"
+                # Brief initial kinematics seeding (default 3 steps ≈ 0.13s); stay cleanly NORMAL
+                # without showing a misleading WARMUP badge while AI inference ramps up immediately.
+                track.status = PersonStatus.NORMAL
+                track.detail_note = ""
                 render_items.append(
                     PersonRenderInfo(
                         person_id=pid,

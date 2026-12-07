@@ -888,8 +888,8 @@ def test_fall_very_early_in_stream_after_warmup_8(
     start_step: float,
     use_stub: bool,
 ) -> None:
-    """Falls starting right after warmup=8 steps (or even during warmup at step 4) must confirm."""
-    assert system_config.bilstm.min_warmup_steps == 8
+    """Falls starting right after early seeding (or immediately at step 4) must confirm."""
+    assert system_config.bilstm.min_warmup_steps == 3
     tr = _make_tracker(classifier, system_config, use_stub=use_stub)
     seq = [
         make_pose(

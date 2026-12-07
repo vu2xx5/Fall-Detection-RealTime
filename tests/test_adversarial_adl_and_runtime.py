@@ -1168,15 +1168,14 @@ def test_warmup_completes_at_default_8_steps_with_accurate_label(
     classifier: FallBiLSTMClassifier,
     system_config: SystemConfig,
 ) -> None:
-    """Default min_warmup_steps=8 finishes warmup in 8 strided steps and labels x/8."""
-    assert system_config.bilstm.min_warmup_steps == 8
-    tr = _make_tracker(classifier, system_config, use_stub=True, stub_prob=0.05)
+    """Default min_warmup_steps=3 starts AI scoring almost immediately (~0.13s) with no WARMUP badge."""
+    assert system_config.bilstm.min_warmup_steps == 3
+    tr = _make_tracker(classifier, system_config, use_stub=True, stub_prob=0.12)
     kpts = make_pose(tilt_deg=0.0, cx=320.0, ankle_y=420.0)
     bbox = bbox_from_kpts(kpts)
 
-    warmup_notes: list[str] = []
-    first_normal_frame: int | None = None
-    for f_idx in range(1, 25):
+    first_scored_frame: int | None = None
+    for f_idx in range(1, 20):
         t = f_idx / 30.0
         ui, _ = tr.process_detections(
             track_ids=np.array([1], dtype=np.int64),
@@ -1185,15 +1184,12 @@ def test_warmup_completes_at_default_8_steps_with_accurate_label(
             now_mono=t,
             now_wall=1700000000.0 + t,
         )
-        if ui[0].status == PersonStatus.WARMUP:
-            warmup_notes.append(ui[0].detail_note)
-        elif first_normal_frame is None:
-            first_normal_frame = f_idx
+        assert ui[0].status != PersonStatus.WARMUP
+        if ui[0].probability > 0.0 and first_scored_frame is None:
+            first_scored_frame = f_idx
 
-    assert warmup_notes[0] == "1/8"
-    assert warmup_notes[-1] == "7/8"
-    # With stride=2, 8th strided step arrives on frame 15 ((8 - 1) * 2 + 1 = 15)
-    assert first_normal_frame == 15
+    # With stride=2, 3rd strided step arrives on frame 5 ((3 - 1) * 2 + 1 = 5)
+    assert first_scored_frame == 5
 
 
 def test_relink_blocks_upright_bystander_from_stealing_active_falling_track(

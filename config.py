@@ -134,9 +134,10 @@ class BiLSTMConfig:
     override_threshold: float | None = None
     override_seq_len: int | None = None
     override_frame_stride: int | None = None
-    # Minimum strided frames buffered before running inference (left-padded with first frame
-    # until full 30-frame window is filled: 8 strided steps = ~0.5s at 30 FPS)
-    min_warmup_steps: int = 8
+    # Minimum strided frames buffered before running AI inference (left-padded with first frame
+    # until full 30-frame window is filled: 3 strided steps = ~0.13s at 30 FPS — just enough
+    # for non-zero velocity & 2nd-order acceleration without showing a sluggish WARMUP phase)
+    min_warmup_steps: int = 3
 
 
 @dataclass

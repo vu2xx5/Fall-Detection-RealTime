@@ -579,7 +579,7 @@ def parse_args(argv: list[str] | None = None) -> SystemConfig:
         "--warmup-steps",
         type=int,
         default=None,
-        help="Minimum strided frames before BiLSTM inference starts (default: 8 ≈ 0.5s at 30 FPS).",
+        help="Minimum strided frames before AI inference starts (default: 3 ≈ 0.13s at 30 FPS).",
     )
     parser.add_argument(
         "--device",
