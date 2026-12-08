@@ -64,6 +64,8 @@ class RawMemmapFallDataset(Dataset):
 
         feat = build_features(raw_win, min_conf=self.min_conf)
         feat = ((feat - self.mean) / self.std).astype(np.float32)
+        if not np.all(np.isfinite(feat)):
+            feat = np.nan_to_num(feat, nan=0.0, posinf=10.0, neginf=-10.0).astype(np.float32)
         x_t = torch.from_numpy(feat)
         y_t = torch.tensor(float(self.y[idx]), dtype=torch.float32)
         if self.return_index:
@@ -94,8 +96,10 @@ class DynamicSourceHNMSampler(Sampler[int]):
         if len(self.y) != len(self.sources):
             raise ValueError("y_train and sources_train must have the same length.")
         self.n = len(self.y)
+        if self.n == 0:
+            raise ValueError("DynamicSourceHNMSampler requires at least 1 training sample.")
         self.target_pos_ratio = float(np.clip(target_pos_ratio, 0.05, 0.95))
-        self.num_samples = int(num_samples) if num_samples is not None else self.n
+        self.num_samples = max(0, int(num_samples)) if num_samples is not None else self.n
         self.seed = int(seed)
         self._epoch = 0
 
@@ -156,7 +160,13 @@ class DynamicSourceHNMSampler(Sampler[int]):
         while preserving the overall positive/negative balance across the epoch.
         """
         idx_arr = np.asarray(local_neg_indices, dtype=np.int64).reshape(-1)
-        p_arr = np.clip(np.asarray(neg_probs, dtype=np.float64).reshape(-1), 0.0, 1.0)
+        p_arr = np.clip(
+            np.nan_to_num(np.asarray(neg_probs, dtype=np.float64).reshape(-1), nan=0.0, posinf=1.0, neginf=0.0),
+            0.0,
+            1.0,
+        )
+        if len(idx_arr) != len(p_arr):
+            raise ValueError("local_neg_indices and neg_probs must have the same length.")
 
         self.hnm_multipliers.fill(1.0)
         hard_mask = p_arr >= float(prob_thresh)
@@ -177,10 +187,12 @@ class DynamicSourceHNMSampler(Sampler[int]):
             target_neg_ratio = 1.0 - self.target_pos_ratio
             updated[pos_mask] *= self.target_pos_ratio / pos_mass
             updated[neg_mask] *= target_neg_ratio / neg_mass
-        else:
-            updated /= max(float(updated.sum()), 1e-12)
 
-        self.current_weights = updated / max(float(updated.sum()), 1e-12)
+        w_sum = float(updated.sum())
+        if not np.isfinite(w_sum) or w_sum <= 0.0:
+            self.current_weights = np.full(self.n, 1.0 / self.n, dtype=np.float64)
+        else:
+            self.current_weights = updated / w_sum
         return {
             "hard_neg_count": int(hard_mask.sum()),
             "hard_neg_ratio": float(hard_mask.mean()) if len(p_arr) else 0.0,
@@ -217,15 +229,18 @@ def compute_mean_std_from_raw_chunked(
     if w_arr is not None and len(w_arr) != len(idx_arr):
         raise ValueError("sample_weights must match indices length.")
 
+    eff_chunk = max(1, int(chunk_size))
     total_w = 0.0
     s1 = np.zeros(FEATURE_DIM, dtype=np.float64)
     s2 = np.zeros(FEATURE_DIM, dtype=np.float64)
 
-    for start in range(0, len(idx_arr), chunk_size):
-        end = min(start + chunk_size, len(idx_arr))
+    for start in range(0, len(idx_arr), eff_chunk):
+        end = min(start + eff_chunk, len(idx_arr))
         batch_idx = idx_arr[start:end]
         raw_part = np.asarray(X_raw[batch_idx], dtype=np.float32)
         feat_part = build_features(raw_part, min_conf=min_conf).astype(np.float64)
+        if not np.all(np.isfinite(feat_part)):
+            feat_part = np.nan_to_num(feat_part, nan=0.0, posinf=10.0, neginf=-10.0)
         n_b, t_b, _ = feat_part.shape
 
         if w_arr is None:
@@ -270,10 +285,11 @@ def merge_sources_to_raw_memmap(
     y_chunks, g_chunks, v_chunks, s_chunks = [], [], [], []
     offset = 0
 
+    eff_chunk = max(1, int(chunk_size))
     for src_name, x_raw, y, groups, vis in source_parts:
         n_part = len(y)
-        for i in range(0, n_part, chunk_size):
-            end = min(i + chunk_size, n_part)
+        for i in range(0, n_part, eff_chunk):
+            end = min(i + eff_chunk, n_part)
             mm[offset + i : offset + end] = np.asarray(x_raw[i:end], dtype=np.float32)
         offset += n_part
         y_chunks.append(np.asarray(y, dtype=np.int64))

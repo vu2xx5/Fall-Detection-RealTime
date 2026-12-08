@@ -15,7 +15,7 @@ import os
 import re
 import threading
 from typing import Union
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 import cv2
 import numpy as np
@@ -44,19 +44,44 @@ _HOST_PORT_RE = re.compile(r"^(?:\[[0-9a-fA-F:]+\]|[^:\[\]/\?#]+)(?::\d+)?$")
 _AFTER_AT_HOST_RE = re.compile(r"^(?:\[[0-9a-fA-F:]+\]|[A-Za-z0-9._-]+)(?::\d+)?(?=$|[/?#])")
 
 
+# Substring markers catch vendor-prefixed secrets (e.g. `X-Amz-Signature`, `X-Amz-Credential`,
+# `X-Amz-Security-Token`, `client_secret`, `user_password`, `auth_token`).
+_SENSITIVE_QUERY_SUBSTRINGS: tuple[str, ...] = (
+    "password",
+    "passwd",
+    "token",
+    "secret",
+    "signature",
+    "credential",
+    "apikey",
+    "api_key",
+    "access_key",
+)
+
+
+def _is_sensitive_query_key(raw_key: str) -> bool:
+    key = unquote(raw_key).strip().lower()
+    if key in _SENSITIVE_QUERY_KEYS:
+        return True
+    return any(marker in key for marker in _SENSITIVE_QUERY_SUBSTRINGS)
+
+
 def _redact_query_secrets(query: str) -> str:
-    """Mask sensitive query parameter values without re-encoding unrelated params."""
+    """Mask sensitive query parameter values without re-encoding unrelated params.
+
+    Handles both `&` and legacy `;` parameter separators.
+    """
     if not query:
         return query
     parts: list[str] = []
-    for item in query.split("&"):
-        if "=" in item:
+    for item in re.split(r"([&;])", query):
+        if item not in ("&", ";") and "=" in item:
             raw_k, _ = item.split("=", 1)
-            if raw_k.strip().lower() in _SENSITIVE_QUERY_KEYS:
+            if _is_sensitive_query_key(raw_k):
                 parts.append(f"{raw_k}=***")
                 continue
         parts.append(item)
-    return "&".join(parts)
+    return "".join(parts)
 
 
 def _is_valid_frame(frame: object) -> bool:
@@ -351,6 +376,36 @@ class VideoStreamReader:
                 self._stream_ended = True
                 self._cond.notify_all()
 
+    def grab(self) -> bool:
+        """Advance a local video file by one frame without BGR decoding (no-op on live streams)."""
+        if self.is_live or self.is_network_stream or self._stopped.is_set():
+            return False
+        with self._cap_lock:
+            cap = self._cap
+            if cap is None or self._stopped.is_set():
+                return False
+            try:
+                return bool(cap.grab())
+            except Exception:
+                return False
+
+    def skip_frames(self, count: int) -> int:
+        """Skip up to `count` local video frames via `grab()` and return the count skipped."""
+        if self.is_live or self.is_network_stream or self._stopped.is_set():
+            return 0
+        try:
+            n = int(count)
+        except (TypeError, ValueError):
+            return 0
+        if n <= 0:
+            return 0
+        skipped = 0
+        for _ in range(n):
+            if not self.grab():
+                break
+            skipped += 1
+        return skipped
+
     def read(self) -> tuple[bool, np.ndarray | None]:
         """Read next video frame (sequential for files/webcam, latest-frame for RTSP)."""
         if not self.is_network_stream:
@@ -386,18 +441,23 @@ class VideoStreamReader:
             while not self._stopped.is_set():
                 with self._cap_lock:
                     cap = self._cap
-                    if cap is None or self._stopped.is_set():
+                    if self._stopped.is_set():
                         return False, None
-                    try:
-                        ok, frame = cap.read()
-                    except Exception as exc:
-                        logger.warning(
-                            "Webcam %r read raised %s: %s",
-                            self._safe_source,
-                            type(exc).__name__,
-                            exc,
-                        )
+                    if cap is None:
+                        # A previous reopen attempt raised; keep counting toward
+                        # max_retries instead of silently ending the live session.
                         ok, frame = False, None
+                    else:
+                        try:
+                            ok, frame = cap.read()
+                        except Exception as exc:
+                            logger.warning(
+                                "Webcam %r read raised %s: %s",
+                                self._safe_source,
+                                type(exc).__name__,
+                                exc,
+                            )
+                            ok, frame = False, None
 
                 if ok and _is_valid_frame(frame):
                     return True, frame

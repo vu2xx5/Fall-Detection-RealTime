@@ -1,0 +1,50 @@
+{
+  "_comment": "Mau ROI cho camera co dinh duong pho Ha Noi. Toa do chuan hoa [0..1]: x = cot/chieu rong khung, y = hang/chieu cao khung, goc (0,0) o tren-trai. Moi vung la polygon >= 3 dinh [[x, y], ...]. Chinh lai theo goc camera that truoc khi trien khai. Dung: python3 main.py --roi-config configs/hanoi_street_roi.example.json (hoac them --scene outdoor)",
+  "schema_version": 1,
+  "scene": "hanoi_street_fixed_camera",
+  "reference_frame": "16:9, camera gan cao 4-5 m nhin xuong via he va long duong",
+
+  "hazard_zones": [
+    {
+      "name": "open_manhole_sidewalk",
+      "_comment": "Mieng ho ga/cong mo tren via he (nguoi roi xuong ho -> PIT_FALL).",
+      "polygon": [[0.58, 0.72], [0.69, 0.72], [0.70, 0.80], [0.57, 0.80]]
+    },
+    {
+      "name": "construction_pit_curb",
+      "_comment": "Ho dao/thi cong sat le duong.",
+      "polygon": [[0.12, 0.66], [0.27, 0.66], [0.29, 0.78], [0.10, 0.78]]
+    }
+  ],
+
+  "safe_exit_zones": [
+    {
+      "name": "underground_crossing_entrance",
+      "_comment": "Loi xuong ham di bo: nguoi bien mat theo huong xuong la di chuyen binh thuong, khong phai roi.",
+      "polygon": [[0.80, 0.55], [0.97, 0.55], [0.97, 0.90], [0.78, 0.90]]
+    },
+    {
+      "name": "staircase_to_overpass",
+      "_comment": "Cau thang len cau vuot/nha dan.",
+      "polygon": [[0.02, 0.50], [0.09, 0.50], [0.09, 0.64], [0.02, 0.64]]
+    }
+  ],
+
+  "ignore_zones": [
+    {
+      "name": "overhead_shop_signs",
+      "_comment": "Bien hieu/quang cao phia tren de tranh nhan nham hinh nguoi tren bien.",
+      "polygon": [[0.00, 0.00], [1.00, 0.00], [1.00, 0.14], [0.00, 0.14]]
+    },
+    {
+      "name": "street_tree_foliage",
+      "_comment": "Tan cay xanh ven duong (bong la nhieu gay phat hien sai).",
+      "polygon": [[0.30, 0.10], [0.52, 0.10], [0.50, 0.34], [0.32, 0.34]]
+    },
+    {
+      "name": "billboard_gantry",
+      "_comment": "Khung bien bao/den tin hieu treo.",
+      "polygon": [[0.62, 0.14], [0.90, 0.14], [0.90, 0.30], [0.62, 0.30]]
+    }
+  ]
+}

@@ -1,0 +1,104 @@
+{
+  "classifier_benchmark": [
+    {
+      "backend": "PyTorch FP32 (CPU)",
+      "batch_size": 1,
+      "size_mb": 29.047,
+      "mean_ms": 20.943,
+      "p50_ms": 20.797,
+      "p95_ms": 21.876,
+      "p99_ms": 22.508,
+      "windows_per_sec": 47.7,
+      "max_diff_vs_fp32": 0.0
+    },
+    {
+      "backend": "PyTorch FP32 (CPU)",
+      "batch_size": 4,
+      "size_mb": 29.047,
+      "mean_ms": 35.615,
+      "p50_ms": 35.563,
+      "p95_ms": 35.977,
+      "p99_ms": 36.626,
+      "windows_per_sec": 112.3,
+      "max_diff_vs_fp32": 0.0
+    },
+    {
+      "backend": "PyTorch FP32 (CPU)",
+      "batch_size": 8,
+      "size_mb": 29.047,
+      "mean_ms": 49.65,
+      "p50_ms": 49.452,
+      "p95_ms": 50.68,
+      "p99_ms": 51.191,
+      "windows_per_sec": 161.1,
+      "max_diff_vs_fp32": 0.0
+    },
+    {
+      "backend": "PyTorch FP32 (CUDA)",
+      "batch_size": 1,
+      "size_mb": 29.047,
+      "mean_ms": 7.491,
+      "p50_ms": 7.478,
+      "p95_ms": 7.577,
+      "p99_ms": 7.605,
+      "windows_per_sec": 133.5,
+      "max_diff_vs_fp32": 1.8e-05
+    },
+    {
+      "backend": "PyTorch FP32 (CUDA)",
+      "batch_size": 4,
+      "size_mb": 29.047,
+      "mean_ms": 7.715,
+      "p50_ms": 7.704,
+      "p95_ms": 7.796,
+      "p99_ms": 7.852,
+      "windows_per_sec": 518.5,
+      "max_diff_vs_fp32": 7.88e-05
+    },
+    {
+      "backend": "PyTorch FP32 (CUDA)",
+      "batch_size": 8,
+      "size_mb": 29.047,
+      "mean_ms": 7.725,
+      "p50_ms": 7.717,
+      "p95_ms": 7.78,
+      "p99_ms": 7.848,
+      "windows_per_sec": 1035.5,
+      "max_diff_vs_fp32": 8.64e-05
+    },
+    {
+      "backend": "ONNX Runtime FP32 (CUDA)",
+      "batch_size": 1,
+      "size_mb": 29.06,
+      "mean_ms": 5.909,
+      "p50_ms": 5.908,
+      "p95_ms": 5.925,
+      "p99_ms": 5.933,
+      "windows_per_sec": 169.2,
+      "max_diff_vs_fp32": 3.16e-06
+    },
+    {
+      "backend": "ONNX Runtime FP32 (CUDA)",
+      "batch_size": 4,
+      "size_mb": 29.06,
+      "mean_ms": 6.939,
+      "p50_ms": 6.939,
+      "p95_ms": 6.958,
+      "p99_ms": 6.967,
+      "windows_per_sec": 576.5,
+      "max_diff_vs_fp32": 8.79e-05
+    },
+    {
+      "backend": "ONNX Runtime FP32 (CUDA)",
+      "batch_size": 8,
+      "size_mb": 29.06,
+      "mean_ms": 7.411,
+      "p50_ms": 7.41,
+      "p95_ms": 7.431,
+      "p99_ms": 7.437,
+      "windows_per_sec": 1079.5,
+      "max_diff_vs_fp32": 0.000207
+    }
+  ],
+  "yolo_benchmark": []
+}

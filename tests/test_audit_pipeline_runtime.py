@@ -43,7 +43,15 @@ import yaml
 
 import config as config_mod
 from anti_adl import MultiPersonFallTracker, PersonRenderInfo, PersonStatus
-from config import PROJECT_DIR, SystemConfig, TelegramConfig, _load_dotenv
+from config import (
+    DEFAULT_MODEL_PROFILE,
+    LEGACY_V2_CHECKPOINT_PATH,
+    PROJECT_DIR,
+    SystemConfig,
+    TelegramConfig,
+    _load_dotenv,
+    resolve_default_checkpoint,
+)
 from main import FallDetectionEngine, parse_args
 from model import FallBiLSTMClassifier, resolve_device
 from stream_loader import VideoStreamReader, redact_url_credentials
@@ -1521,7 +1529,16 @@ def test_model_checkpoint_metadata_vs_config_and_device_parity(
 ) -> None:
     """Verify fall_bilstm_v2.pt metadata, all-zero input finiteness, and CPU/MPS parity."""
     cfg = SystemConfig()
-    assert Path(cfg.bilstm.checkpoint_path).name == "fall_bilstm_v2.pt"
+    assert cfg.bilstm.model_profile == DEFAULT_MODEL_PROFILE == "auto"
+    assert cfg.outdoor.scene_mode == "auto"
+    resolved_default = Path(resolve_default_checkpoint(DEFAULT_MODEL_PROFILE)).name
+    assert Path(cfg.bilstm.checkpoint_path).name == resolved_default
+    assert resolved_default in {
+        "fall_v4_hetero_ensemble.onnx",
+        "fall_v4_hetero_ensemble.pt",
+        "fall_bilstm_v2.pt",
+    }
+    assert Path(LEGACY_V2_CHECKPOINT_PATH).name == "fall_bilstm_v2.pt"
     assert cfg.bilstm.override_threshold is None
     assert cfg.bilstm.override_seq_len is None
     assert cfg.bilstm.override_frame_stride is None

@@ -13,6 +13,7 @@ __pycache__/
 htmlcov/
 .mypy_cache/
 .ruff_cache/
+.ipynb_checkpoints/
 
 # Virtual environments
 .venv/
@@ -26,13 +27,16 @@ Thumbs.db
 .vscode/
 .idea/
 
-# Runtime alert snapshots & exported videos
+# Runtime alert snapshots & local/exported videos
 alerts/*
 !alerts/.gitkeep
 outputs/
 *.mp4
 *.avi
 *.mov
+*.mkv
+*.webm
+*.m4v
 
 # Optional larger Ultralytics pose & outdoor scene weights (keep base yolo11n-pose.pt tracked)
 yolo11s-pose.pt
@@ -44,8 +48,19 @@ yolo11*-seg.pt
 rtdetr-*.pt
 yolov8*-world*.pt
 
-# Generated edge deployment artifacts (reproducible via export_edge.py)
+# Generated edge deployment artifacts & metadata sidecars (reproducible via export_edge.py)
 *.onnx
 *.engine
 *.trt
+*.plan
 *.meta.json
+
+# v4 deployment & training caches: heavy binaries stay local / on Google Drive (MyDrive/fall_detection_v4/)
+# Tracked on purpose: models/v4/README.md, docs/v4_results/**, configs/*.example.json,
+#                     fall_bilstm_v2.pt, yolo11n-pose.pt
+v3_artifacts/
+v4_artifacts/
+data_cache/
+seed_cache/
+models/v4/*.pt
+*.npz

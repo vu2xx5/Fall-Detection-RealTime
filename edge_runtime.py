@@ -21,6 +21,7 @@ from typing import Any
 import numpy as np
 import torch
 
+from config import resolve_default_checkpoint
 from model import (
     EXPECTED_FEATURE_SCHEMA,
     CheckpointMetadata,
@@ -30,6 +31,16 @@ from model import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _mps_available() -> bool:
+    """Return True when PyTorch Apple Silicon MPS execution is available."""
+    return bool(hasattr(torch.backends, "mps") and torch.backends.mps.is_available())
+
+
+def _is_v4_checkpoint(path: Path) -> bool:
+    """Return True when `path` is an existing v4 artifact inside a `models/v4/` directory."""
+    return path.is_file() and path.parent.name == "v4" and "v4" in path.stem.lower()
 
 
 def metadata_sidecar_path(model_path: str | Path) -> Path:
@@ -147,11 +158,12 @@ class OnnxFallClassifier:
             raise FileNotFoundError(f"ONNX model not found at: {self.checkpoint_path}")
 
         dev_str = str(device).strip().lower() if device is not None else "auto"
+        dev_kind = dev_str.split(":", 1)[0]  # "cuda:0" -> "cuda"
         available = ort.get_available_providers()
         providers: list[str] = []
-        if dev_str in ("auto", "cuda") and "CUDAExecutionProvider" in available:
+        if dev_kind in ("auto", "cuda") and "CUDAExecutionProvider" in available:
             providers.append("CUDAExecutionProvider")
-        if use_coreml and "CoreMLExecutionProvider" in available and dev_str in ("auto", "mps", "coreml"):
+        if use_coreml and "CoreMLExecutionProvider" in available and dev_kind in ("auto", "mps", "coreml"):
             providers.append("CoreMLExecutionProvider")
         providers.append("CPUExecutionProvider")
 
@@ -325,7 +337,12 @@ class TensorRTFallClassifier:
         out_probs = torch.empty((bsz,), device=self.device, dtype=torch.float32)
         out_attn = torch.empty((bsz, seq_t), device=self.device, dtype=torch.float32)
 
+        # `inp` (H2D copy) and the output buffers were enqueued on the caller's current stream;
+        # make the private TRT stream wait for them (captured BEFORE switching streams, since
+        # inside `torch.cuda.stream(...)` current_stream() returns the TRT stream itself).
+        caller_stream = torch.cuda.current_stream(self.device)
         with torch.cuda.stream(self._stream):
+            self._stream.wait_stream(caller_stream)
             if self._use_v3:
                 self._context.set_input_shape(self._input_name, (bsz, seq_t, fdim))
                 self._context.set_tensor_address(self._input_name, int(inp.data_ptr()))
@@ -354,11 +371,19 @@ class TensorRTFallClassifier:
         arr = np.asarray(x_standardized, dtype=np.float32)
         if arr.ndim == 2:
             arr = arr[None, ...]
+        if arr.ndim != 3:
+            raise ValueError(
+                f"Expected 3D batch (N, T, {self.meta.feature_dim}), got shape {arr.shape}."
+            )
         if arr.shape[0] == 0:
             return (
                 np.empty((0,), dtype=np.float32),
                 np.empty((0, self.meta.seq_len), dtype=np.float32),
                 np.empty((0, 17), dtype=np.float32),
+            )
+        if arr.shape[1] == 0 or arr.shape[2] != self.meta.feature_dim:
+            raise ValueError(
+                f"Expected window shape (N, T>=1, {self.meta.feature_dim}), got {arr.shape}."
             )
         arr = np.ascontiguousarray(np.nan_to_num(arr, nan=0.0, posinf=10.0, neginf=-10.0))
         probs, attn = self._run_trt(arr)
@@ -369,6 +394,454 @@ class TensorRTFallClassifier:
     def predict_standardized_batch(self, x_standardized: np.ndarray) -> np.ndarray:
         probs, _, _ = self.predict_with_explanation(x_standardized)
         return probs
+
+
+class AdaptiveCascadeFallClassifier:
+    """
+    All-in-One 2-Stage Adaptive Cascade + Auto-MPS Fall Classifier (`--model-profile auto`).
+
+    Stage 1 (`fast_clf`, e.g. ST-GCN v4 ONNX, ~3.15 ms CPU) screens every sliding window.
+    Only windows whose Stage-1 fall probability reaches `gate_threshold` escalate to Stage 2
+    (`accurate_clf`, e.g. 9-member Heterogeneous Ensemble, thr=0.5582). When an escalated
+    batch contains `>= mps_batch_threshold` people on Apple Silicon and `accurate_mps_path`
+    exists on disk, Stage 2 lazily loads a PyTorch MPS instance once for multi-person speedup.
+
+    Exposes the exact classifier contract used by `MultiPersonFallTracker`:
+      - `.meta`, `.backend_name`, `.device`, `.checkpoint_path`, `.active_providers`
+      - `.predict_standardized_batch(x)` & `.predict_with_explanation(x)`
+      - `.cascade_stats()` telemetry summary
+    """
+
+    def __init__(
+        self,
+        fast_clf: FallBiLSTMClassifier | OnnxFallClassifier | TensorRTFallClassifier,
+        accurate_clf: FallBiLSTMClassifier | OnnxFallClassifier | TensorRTFallClassifier,
+        gate_threshold: float = 0.20,
+        mps_batch_threshold: int = 3,
+        accurate_mps_path: str | Path | None = None,
+        override_threshold: float | None = None,
+        override_seq_len: int | None = None,
+        override_frame_stride: int | None = None,
+        allow_mps: bool = True,
+    ) -> None:
+        gate_thr = float(gate_threshold)
+        if not math.isfinite(gate_thr) or not (0.0 <= gate_thr <= 1.0):
+            raise ValueError(
+                f"gate_threshold must be finite and in [0.0, 1.0], got {gate_threshold!r}."
+            )
+        mps_thr = int(mps_batch_threshold)
+        if mps_thr < 1:
+            raise ValueError(
+                f"mps_batch_threshold must be >= 1, got {mps_batch_threshold!r}."
+            )
+
+        if fast_clf.meta.feature_dim != accurate_clf.meta.feature_dim:
+            raise ValueError(
+                f"Stage-1 feature_dim={fast_clf.meta.feature_dim} does not match "
+                f"Stage-2 feature_dim={accurate_clf.meta.feature_dim}."
+            )
+        if fast_clf.meta.seq_len != accurate_clf.meta.seq_len:
+            raise ValueError(
+                f"Stage-1 seq_len={fast_clf.meta.seq_len} does not match "
+                f"Stage-2 seq_len={accurate_clf.meta.seq_len}."
+            )
+
+        self.fast_clf = fast_clf
+        self.accurate_clf = accurate_clf
+        self.gate_threshold: float = gate_thr
+        self.mps_batch_threshold: int = mps_thr
+
+        # Canonical contract inherits Stage-2 accurate metadata (thr=0.5582, mean/std, 9 members)
+        self.meta: CheckpointMetadata = accurate_clf.meta
+        self.device = accurate_clf.device
+        acc_ckpt = getattr(accurate_clf, "checkpoint_path", None)
+        self.checkpoint_path: Path = Path(acc_ckpt) if acc_ckpt is not None else Path("<cascade>")
+        fast_ckpt = getattr(fast_clf, "checkpoint_path", None)
+        self.fast_checkpoint_path: Path | None = Path(fast_ckpt) if fast_ckpt is not None else None
+        self.active_providers: list[str] = list(getattr(accurate_clf, "active_providers", []) or [])
+        self.proj_feature_weights: np.ndarray = np.asarray(
+            getattr(
+                accurate_clf,
+                "proj_feature_weights",
+                np.ones((self.meta.feature_dim,), dtype=np.float32),
+            ),
+            dtype=np.float32,
+        )
+
+        acc_backend = str(getattr(accurate_clf, "backend_name", "onnx") or "onnx").strip().lower()
+        self._base_backend_name: str = f"cascade-{acc_backend}"
+        self.backend_name: str = self._base_backend_name
+
+        # Exact affine re-standardization from accurate_clf (caller) space -> fast_clf space:
+        #   x_raw      = x_acc * acc_std + acc_mean
+        #   x_for_fast = (x_raw - fast_mean) / fast_std
+        #              = x_acc * (acc_std / fast_std) + (acc_mean - fast_mean) / fast_std
+        acc_mean = np.asarray(accurate_clf.meta.mean, dtype=np.float32).reshape(-1)
+        acc_std = np.maximum(np.asarray(accurate_clf.meta.std, dtype=np.float32).reshape(-1), 1e-6)
+        fast_mean = np.asarray(fast_clf.meta.mean, dtype=np.float32).reshape(-1)
+        fast_std = np.maximum(np.asarray(fast_clf.meta.std, dtype=np.float32).reshape(-1), 1e-6)
+        re_scale = (acc_std / fast_std).astype(np.float32)
+        re_shift = ((acc_mean - fast_mean) / fast_std).astype(np.float32)
+        self._needs_fast_rescale: bool = bool(
+            float(np.max(np.abs(re_scale - 1.0))) > 1e-5
+            or float(np.max(np.abs(re_shift))) > 1e-5
+        )
+        self._fast_re_scale: np.ndarray = re_scale.reshape(1, 1, -1)
+        self._fast_re_shift: np.ndarray = re_shift.reshape(1, 1, -1)
+
+        # Lazy Apple Silicon MPS Stage-2 accelerator state
+        self._accurate_mps_path: Path | None = (
+            Path(accurate_mps_path) if accurate_mps_path is not None else None
+        )
+        self._allow_mps: bool = bool(allow_mps)
+        self._override_threshold = override_threshold
+        self._override_seq_len = override_seq_len
+        self._override_frame_stride = override_frame_stride
+        self._mps_clf: FallBiLSTMClassifier | None = None
+        self._mps_load_failed: bool = False
+        self._mps_needs_rescale: bool = False
+        self._mps_re_scale: np.ndarray | None = None
+        self._mps_re_shift: np.ndarray | None = None
+
+        # Telemetry counters
+        self.total_samples: int = 0
+        self.stage1_only_samples: int = 0
+        self.stage2_escalated_samples: int = 0
+        self.mps_batch_calls: int = 0
+
+        logger.info(
+            "Initialized AdaptiveCascade | stage1=%s (rescale=%s) -> stage2=%s "
+            "| gate=%.2f mps_batch>=%d mps_path=%s",
+            self.fast_checkpoint_path.name if self.fast_checkpoint_path else "<in-memory>",
+            self._needs_fast_rescale,
+            self.checkpoint_path.name,
+            self.gate_threshold,
+            self.mps_batch_threshold,
+            self._accurate_mps_path.name if self._accurate_mps_path else "none",
+        )
+
+    def reset_cascade_stats(self) -> None:
+        """Reset cascade escalation telemetry counters to zero."""
+        self.total_samples = 0
+        self.stage1_only_samples = 0
+        self.stage2_escalated_samples = 0
+        self.mps_batch_calls = 0
+
+    def cascade_stats(self) -> dict[str, Any]:
+        """Return live telemetry for Stage-1 screening, Stage-2 escalation, and MPS batching."""
+        esc_rate = (
+            float(self.stage2_escalated_samples) / float(self.total_samples)
+            if self.total_samples > 0
+            else 0.0
+        )
+        return {
+            "total_samples": int(self.total_samples),
+            "stage1_only_samples": int(self.stage1_only_samples),
+            "stage2_escalated_samples": int(self.stage2_escalated_samples),
+            "escalation_rate": esc_rate,
+            "mps_batch_calls": int(self.mps_batch_calls),
+            "mps_loaded": self._mps_clf is not None,
+            "gate_threshold": float(self.gate_threshold),
+        }
+
+    def _prepare_batch(self, x_standardized: np.ndarray) -> np.ndarray:
+        arr = np.asarray(x_standardized, dtype=np.float32)
+        if arr.ndim == 2:
+            arr = arr[None, ...]
+        if arr.ndim != 3:
+            raise ValueError(
+                f"Expected 3D batch (N, T, {self.meta.feature_dim}) or "
+                f"2D window (T, {self.meta.feature_dim}), got shape {arr.shape}."
+            )
+        if arr.shape[0] == 0:
+            return arr
+        if arr.shape[1] == 0 or arr.shape[2] != self.meta.feature_dim:
+            raise ValueError(
+                f"Expected window shape (N, T>=1, {self.meta.feature_dim}), got {arr.shape}."
+            )
+        if not np.all(np.isfinite(arr)):
+            arr = np.nan_to_num(arr, nan=0.0, posinf=10.0, neginf=-10.0)
+        return np.ascontiguousarray(arr, dtype=np.float32)
+
+    def _to_fast_standardized(self, x_acc: np.ndarray) -> np.ndarray:
+        if not self._needs_fast_rescale:
+            return x_acc
+        return np.ascontiguousarray(
+            x_acc * self._fast_re_scale + self._fast_re_shift,
+            dtype=np.float32,
+        )
+
+    def _to_mps_standardized(self, x_acc: np.ndarray) -> np.ndarray:
+        if (
+            not self._mps_needs_rescale
+            or self._mps_re_scale is None
+            or self._mps_re_shift is None
+        ):
+            return x_acc
+        return np.ascontiguousarray(
+            x_acc * self._mps_re_scale + self._mps_re_shift,
+            dtype=np.float32,
+        )
+
+    def _get_mps_classifier(self) -> FallBiLSTMClassifier | None:
+        if self._mps_clf is not None:
+            return self._mps_clf
+        if self._mps_load_failed or not self._allow_mps:
+            return None
+        if self._accurate_mps_path is None or not self._accurate_mps_path.is_file():
+            return None
+        if not _mps_available():
+            return None
+
+        try:
+            mps_clf = FallBiLSTMClassifier(
+                checkpoint_path=self._accurate_mps_path,
+                device="mps",
+                override_threshold=self._override_threshold,
+                override_seq_len=self._override_seq_len,
+                override_frame_stride=self._override_frame_stride,
+            )
+            mps_meta = getattr(mps_clf, "meta", None)
+            if mps_meta is not None:
+                mps_fdim = int(getattr(mps_meta, "feature_dim", self.meta.feature_dim))
+                if mps_fdim != self.meta.feature_dim:
+                    raise ValueError(
+                        f"MPS checkpoint feature_dim={mps_fdim} != {self.meta.feature_dim}."
+                    )
+                raw_m_mean = getattr(mps_meta, "mean", None)
+                raw_m_std = getattr(mps_meta, "std", None)
+                if raw_m_mean is not None and raw_m_std is not None:
+                    acc_mean = np.asarray(self.meta.mean, dtype=np.float32).reshape(-1)
+                    acc_std = np.maximum(
+                        np.asarray(self.meta.std, dtype=np.float32).reshape(-1), 1e-6
+                    )
+                    m_mean = np.asarray(raw_m_mean, dtype=np.float32).reshape(-1)
+                    m_std = np.maximum(np.asarray(raw_m_std, dtype=np.float32).reshape(-1), 1e-6)
+                    m_scale = (acc_std / m_std).astype(np.float32)
+                    m_shift = ((acc_mean - m_mean) / m_std).astype(np.float32)
+                    self._mps_needs_rescale = bool(
+                        float(np.max(np.abs(m_scale - 1.0))) > 1e-5
+                        or float(np.max(np.abs(m_shift))) > 1e-5
+                    )
+                    self._mps_re_scale = m_scale.reshape(1, 1, -1)
+                    self._mps_re_shift = m_shift.reshape(1, 1, -1)
+
+            self._mps_clf = mps_clf
+            self.backend_name = f"{self._base_backend_name}+mps"
+            logger.info(
+                "AdaptiveCascade activated lazy MPS Stage-2 accelerator (%s) for escalated batch >= %d",
+                self._accurate_mps_path.name,
+                self.mps_batch_threshold,
+            )
+            return self._mps_clf
+        except Exception as exc:
+            self._mps_load_failed = True
+            logger.warning(
+                "Lazy MPS Stage-2 load failed for %s (%s); staying on %s.",
+                self._accurate_mps_path,
+                exc,
+                self._base_backend_name,
+            )
+            return None
+
+    def _run_stage2_probs(self, x_esc: np.ndarray) -> np.ndarray:
+        if x_esc.shape[0] >= self.mps_batch_threshold:
+            mps_clf = self._get_mps_classifier()
+            if mps_clf is not None:
+                try:
+                    p_mps = mps_clf.predict_standardized_batch(self._to_mps_standardized(x_esc))
+                    self.mps_batch_calls += 1
+                    return np.clip(
+                        np.nan_to_num(
+                            np.asarray(p_mps, dtype=np.float32).reshape(-1),
+                            nan=0.0,
+                            posinf=1.0,
+                            neginf=0.0,
+                        ),
+                        0.0,
+                        1.0,
+                    ).astype(np.float32)
+                except Exception as exc:
+                    logger.warning(
+                        "MPS Stage-2 inference failed (%s); falling back to %s.",
+                        exc,
+                        self._base_backend_name,
+                    )
+                    self._mps_clf = None
+                    self._mps_load_failed = True
+                    self.backend_name = self._base_backend_name
+
+        p_acc = self.accurate_clf.predict_standardized_batch(x_esc)
+        return np.clip(
+            np.nan_to_num(
+                np.asarray(p_acc, dtype=np.float32).reshape(-1),
+                nan=0.0,
+                posinf=1.0,
+                neginf=0.0,
+            ),
+            0.0,
+            1.0,
+        ).astype(np.float32)
+
+    def _run_stage2_with_explanation(
+        self, x_esc: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        bsz, seq_t = int(x_esc.shape[0]), int(x_esc.shape[1])
+        if bsz >= self.mps_batch_threshold:
+            mps_clf = self._get_mps_classifier()
+            if mps_clf is not None:
+                try:
+                    p_mps, attn_mps, joint_mps = mps_clf.predict_with_explanation(
+                        self._to_mps_standardized(x_esc)
+                    )
+                    self.mps_batch_calls += 1
+                    p_mps = np.clip(
+                        np.nan_to_num(
+                            np.asarray(p_mps, dtype=np.float32).reshape(-1),
+                            nan=0.0,
+                            posinf=1.0,
+                            neginf=0.0,
+                        ),
+                        0.0,
+                        1.0,
+                    ).astype(np.float32)
+                    attn_mps = np.nan_to_num(
+                        np.asarray(attn_mps, dtype=np.float32).reshape(bsz, seq_t),
+                        nan=0.0,
+                        posinf=0.0,
+                        neginf=0.0,
+                    ).astype(np.float32)
+                    joint_mps = np.nan_to_num(
+                        np.asarray(joint_mps, dtype=np.float32).reshape(bsz, 17),
+                        nan=0.0,
+                        posinf=0.0,
+                        neginf=0.0,
+                    ).astype(np.float32)
+                    return p_mps, attn_mps, joint_mps
+                except Exception as exc:
+                    logger.warning(
+                        "MPS Stage-2 explain inference failed (%s); falling back to %s.",
+                        exc,
+                        self._base_backend_name,
+                    )
+                    self._mps_clf = None
+                    self._mps_load_failed = True
+                    self.backend_name = self._base_backend_name
+
+        p_acc, attn_acc, joint_acc = self.accurate_clf.predict_with_explanation(x_esc)
+        p_acc = np.clip(
+            np.nan_to_num(
+                np.asarray(p_acc, dtype=np.float32).reshape(-1),
+                nan=0.0,
+                posinf=1.0,
+                neginf=0.0,
+            ),
+            0.0,
+            1.0,
+        ).astype(np.float32)
+        attn_acc = np.nan_to_num(
+            np.asarray(attn_acc, dtype=np.float32).reshape(bsz, seq_t),
+            nan=0.0,
+            posinf=0.0,
+            neginf=0.0,
+        ).astype(np.float32)
+        joint_acc = np.nan_to_num(
+            np.asarray(joint_acc, dtype=np.float32).reshape(bsz, 17),
+            nan=0.0,
+            posinf=0.0,
+            neginf=0.0,
+        ).astype(np.float32)
+        return p_acc, attn_acc, joint_acc
+
+    def predict_standardized_batch(self, x_standardized: np.ndarray) -> np.ndarray:
+        x_acc = self._prepare_batch(x_standardized)
+        if x_acc.shape[0] == 0:
+            return np.empty((0,), dtype=np.float32)
+
+        x_fast = self._to_fast_standardized(x_acc)
+        p_fast = np.clip(
+            np.nan_to_num(
+                np.asarray(
+                    self.fast_clf.predict_standardized_batch(x_fast), dtype=np.float32
+                ).reshape(-1),
+                nan=0.0,
+                posinf=1.0,
+                neginf=0.0,
+            ),
+            0.0,
+            1.0,
+        ).astype(np.float32)
+
+        esc_idx = np.flatnonzero(p_fast >= self.gate_threshold)
+        n_total = int(x_acc.shape[0])
+        n_esc = int(esc_idx.size)
+        self.total_samples += n_total
+        self.stage2_escalated_samples += n_esc
+        self.stage1_only_samples += n_total - n_esc
+
+        if n_esc == 0:
+            return p_fast
+
+        probs = p_fast.copy()
+        x_esc = np.ascontiguousarray(x_acc[esc_idx], dtype=np.float32)
+        probs[esc_idx] = self._run_stage2_probs(x_esc)
+        return probs
+
+    def predict_with_explanation(
+        self, x_standardized: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        x_acc = self._prepare_batch(x_standardized)
+        if x_acc.shape[0] == 0:
+            return (
+                np.empty((0,), dtype=np.float32),
+                np.empty((0, self.meta.seq_len), dtype=np.float32),
+                np.empty((0, 17), dtype=np.float32),
+            )
+
+        bsz, seq_t = int(x_acc.shape[0]), int(x_acc.shape[1])
+        x_fast = self._to_fast_standardized(x_acc)
+        p_fast_raw, attn_fast_raw, joint_fast_raw = self.fast_clf.predict_with_explanation(x_fast)
+        p_fast = np.clip(
+            np.nan_to_num(
+                np.asarray(p_fast_raw, dtype=np.float32).reshape(-1),
+                nan=0.0,
+                posinf=1.0,
+                neginf=0.0,
+            ),
+            0.0,
+            1.0,
+        ).astype(np.float32)
+        attn_fast = np.nan_to_num(
+            np.asarray(attn_fast_raw, dtype=np.float32).reshape(bsz, seq_t),
+            nan=0.0,
+            posinf=0.0,
+            neginf=0.0,
+        ).astype(np.float32)
+        joint_fast = np.nan_to_num(
+            np.asarray(joint_fast_raw, dtype=np.float32).reshape(bsz, 17),
+            nan=0.0,
+            posinf=0.0,
+            neginf=0.0,
+        ).astype(np.float32)
+
+        esc_idx = np.flatnonzero(p_fast >= self.gate_threshold)
+        n_esc = int(esc_idx.size)
+        self.total_samples += bsz
+        self.stage2_escalated_samples += n_esc
+        self.stage1_only_samples += bsz - n_esc
+
+        if n_esc == 0:
+            return p_fast, attn_fast, joint_fast
+
+        probs = p_fast.copy()
+        attn = attn_fast.copy()
+        joint_imp = joint_fast.copy()
+        x_esc = np.ascontiguousarray(x_acc[esc_idx], dtype=np.float32)
+        p_acc, attn_acc, joint_acc = self._run_stage2_with_explanation(x_esc)
+        probs[esc_idx] = p_acc
+        attn[esc_idx] = attn_acc
+        joint_imp[esc_idx] = joint_acc
+        return probs, attn, joint_imp
 
 
 def load_fall_classifier(
@@ -434,4 +907,109 @@ def load_fall_classifier(
 
     raise ValueError(
         f"Unsupported backend={backend!r}. Choose from: 'auto', 'pytorch', 'onnx', 'tensorrt'."
+    )
+
+
+def load_all_in_one_classifier(
+    device: str | torch.device = "auto",
+    backend: str = "auto",
+    gate_threshold: float = 0.20,
+    mps_batch_threshold: int = 3,
+    override_threshold: float | None = None,
+    override_seq_len: int | None = None,
+    override_frame_stride: int | None = None,
+    base_dir: Path | str | None = None,
+) -> (
+    AdaptiveCascadeFallClassifier
+    | FallBiLSTMClassifier
+    | OnnxFallClassifier
+    | TensorRTFallClassifier
+):
+    """
+    Factory for the All-in-One (`auto`) 2-Stage Adaptive Cascade classifier.
+
+    Resolves Stage-1 (`fast`: ST-GCN v4) and Stage-2 (`accurate`: 9-member Heterogeneous
+    Ensemble v4) checkpoints for the requested `backend`, plus an optional PyTorch `.pt`
+    path for lazy Apple Silicon MPS acceleration when escalated batches reach
+    `mps_batch_threshold`.
+
+    If BOTH distinct v4 weights exist on disk, returns `AdaptiveCascadeFallClassifier`.
+    Otherwise (e.g., fresh Git clones without `models/v4/`), falls back gracefully to
+    `load_fall_classifier(accurate_path, ...)` so startup never fails.
+    """
+    fast_path = Path(resolve_default_checkpoint("fast", backend=backend, base_dir=base_dir))
+    accurate_path = Path(
+        resolve_default_checkpoint("accurate", backend=backend, base_dir=base_dir)
+    )
+
+    has_distinct_v4 = (
+        _is_v4_checkpoint(fast_path)
+        and _is_v4_checkpoint(accurate_path)
+        and fast_path.resolve() != accurate_path.resolve()
+    )
+    if not has_distinct_v4:
+        fallback_backend = backend
+        if (
+            accurate_path.suffix.lower() == ".pt"
+            and str(backend or "auto").strip().lower() in ("auto", "onnx", "tensorrt")
+            and not accurate_path.with_suffix(".onnx").is_file()
+        ):
+            fallback_backend = "pytorch"
+        logger.info(
+            "All-in-One cascade v4 weights incomplete (stage1=%s, stage2=%s); "
+            "falling back to single classifier %s (backend=%s).",
+            fast_path.name,
+            accurate_path.name,
+            accurate_path.name,
+            fallback_backend,
+        )
+        return load_fall_classifier(
+            checkpoint_path=accurate_path,
+            device=device,
+            backend=fallback_backend,
+            override_threshold=override_threshold,
+            override_seq_len=override_seq_len,
+            override_frame_stride=override_frame_stride,
+        )
+
+    fast_clf = load_fall_classifier(
+        checkpoint_path=fast_path,
+        device=device,
+        backend=backend,
+        override_threshold=None,
+        override_seq_len=override_seq_len,
+        override_frame_stride=override_frame_stride,
+    )
+    accurate_clf = load_fall_classifier(
+        checkpoint_path=accurate_path,
+        device=device,
+        backend=backend,
+        override_threshold=override_threshold,
+        override_seq_len=override_seq_len,
+        override_frame_stride=override_frame_stride,
+    )
+
+    accurate_mps_path: Path | None = None
+    mps_candidate = Path(
+        resolve_default_checkpoint("accurate", backend="pytorch", base_dir=base_dir)
+    )
+    if _is_v4_checkpoint(mps_candidate) and mps_candidate.suffix.lower() == ".pt":
+        accurate_mps_path = mps_candidate
+
+    dev_str = str(device).strip().lower() if device is not None else "auto"
+    acc_dev_str = str(getattr(accurate_clf, "device", "")).strip().lower()
+    allow_mps = (dev_str == "auto" or dev_str.startswith("mps")) and not acc_dev_str.startswith(
+        "mps"
+    )
+
+    return AdaptiveCascadeFallClassifier(
+        fast_clf=fast_clf,
+        accurate_clf=accurate_clf,
+        gate_threshold=gate_threshold,
+        mps_batch_threshold=mps_batch_threshold,
+        accurate_mps_path=accurate_mps_path,
+        override_threshold=override_threshold,
+        override_seq_len=override_seq_len,
+        override_frame_stride=override_frame_stride,
+        allow_mps=allow_mps,
     )

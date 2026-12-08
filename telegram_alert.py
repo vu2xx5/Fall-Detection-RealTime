@@ -15,6 +15,8 @@ import queue
 import re
 import threading
 import time
+import traceback
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote
@@ -31,6 +33,47 @@ _MAX_CAPTION_LEN = 1024
 _MAX_RETRY_AFTER_SECONDS = 5.0
 _DEFAULT_MAX_SAVED_SNAPSHOTS = 1000
 _BOT_URL_TOKEN_RE = re.compile(r"(/bot)[^/\s]+(/)")
+_MAX_EXTRA_NOTE_LEN = 400
+
+
+class _BotTokenRedactingFilter(logging.Filter):
+    """Mask `/bot<TOKEN>/` URL segments in third-party (urllib3) DEBUG request logs."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            msg = record.getMessage()
+        except Exception:
+            return True
+        redacted = _BOT_URL_TOKEN_RE.sub(r"\1***\2", msg)
+        if redacted != msg:
+            record.msg = redacted
+            record.args = None
+        return True
+
+
+_URLLIB3_TOKEN_FILTER = _BotTokenRedactingFilter()
+_URLLIB3_LOGGER_NAMES = ("urllib3.connectionpool", "urllib3.connection", "urllib3.util.retry")
+
+
+def _install_urllib3_token_filter() -> None:
+    """Idempotently attach the token-redacting filter to urllib3 loggers.
+
+    urllib3 logs the full request line (`POST /bot<TOKEN>/sendPhoto`) at DEBUG level, which
+    would leak the bot token whenever the root logger runs at DEBUG.
+    """
+    for name in _URLLIB3_LOGGER_NAMES:
+        lg = logging.getLogger(name)
+        if _URLLIB3_TOKEN_FILTER not in lg.filters:
+            lg.addFilter(_URLLIB3_TOKEN_FILTER)
+
+
+def _finite_float(value: object, default: float = 0.0) -> float:
+    """Coerce `value` to a finite float, returning `default` on None/NaN/Inf/non-numeric input."""
+    try:
+        out = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return out if math.isfinite(out) else default
 
 
 def _clean_credential(value: object) -> str:
@@ -86,7 +129,8 @@ def _extract_retry_after(resp: object) -> float:
                 pass
     if delay is None:
         headers = getattr(resp, "headers", None)
-        if isinstance(headers, dict):
+        # requests returns CaseInsensitiveDict (a Mapping, NOT a dict subclass)
+        if isinstance(headers, Mapping):
             ra = headers.get("Retry-After") or headers.get("retry-after")
             if ra is not None:
                 try:
@@ -154,6 +198,7 @@ class TelegramAlertService:
         self._total_dispatched = 0
         self._total_delivered = 0
         self._last_status_text = "READY" if self.is_configured else "CREDENTIALS UNSET"
+        _install_urllib3_token_filter()
 
         self._snapshots_dir: Path | None = None
         if cfg.save_snapshots_dir:
@@ -308,6 +353,18 @@ class TelegramAlertService:
         if not self.cfg.enabled or self._closing.is_set() or self._stop_event.is_set():
             return False
 
+        try:
+            person_id = int(person_id)
+        except (TypeError, ValueError, OverflowError):
+            logger.error("Invalid person_id %r; skipping alert.", person_id)
+            return False
+
+        # Sanitize numeric payload fields BEFORE reserving cooldown, so malformed values
+        # (None/str/NaN) can never raise after the reservation and leak a stuck cooldown.
+        safe_conf = _finite_float(confidence)
+        safe_angle = _finite_float(torso_angle_rad)
+        safe_aspect = _finite_float(aspect_ratio)
+
         # Validate timestamps before touching cooldown state
         if now_mono is None:
             mono_now = time.monotonic()
@@ -374,10 +431,6 @@ class TelegramAlertService:
             self._rollback_cooldown(person_id, mono_now, prev_mono)
             return False
         jpeg_bytes = enc.tobytes()
-
-        safe_conf = float(confidence) if math.isfinite(float(confidence)) else 0.0
-        safe_angle = float(torso_angle_rad) if math.isfinite(float(torso_angle_rad)) else 0.0
-        safe_aspect = float(aspect_ratio) if math.isfinite(float(aspect_ratio)) else 0.0
 
         saved_path: str | None = None
         out_file: Path | None = None
@@ -454,6 +507,10 @@ class TelegramAlertService:
             ]
             if payload.extra_note:
                 safe_note = self._sanitize_md_code(payload.extra_note)
+                if len(safe_note) > _MAX_EXTRA_NOTE_LEN:
+                    # Hard caption slicing could cut through a `code span` and make
+                    # Telegram reject the whole alert with HTTP 400 (can't parse entities).
+                    safe_note = safe_note[: _MAX_EXTRA_NOTE_LEN - 3] + "..."
                 lines.append(f"• *Details:* `{safe_note}`")
             return "\n".join(lines)
 
@@ -593,10 +650,16 @@ class TelegramAlertService:
             try:
                 self._send_telegram_photo(item)
             except Exception as exc:
-                logger.exception(
-                    "Unexpected error in TelegramAlertWorker for Person #%d: %s",
+                # NOTE: never use logger.exception()/exc_info here — the raw traceback embeds
+                # str(exc), which may contain https://api.telegram.org/bot<TOKEN>/sendPhoto.
+                tb_text = "".join(
+                    traceback.format_exception(type(exc), exc, exc.__traceback__)
+                )
+                logger.error(
+                    "Unexpected error in TelegramAlertWorker for Person #%d: %s\n%s",
                     item.person_id,
-                    self._redact_token(str(exc)),
+                    self._redact_token(f"{type(exc).__name__}: {exc}"),
+                    self._redact_token(tb_text),
                 )
                 if self.is_configured and item.reserved_mono is not None:
                     self._rollback_cooldown(

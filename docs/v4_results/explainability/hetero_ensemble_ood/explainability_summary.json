@@ -1,0 +1,269 @@
+{
+  "checkpoint": "/content/fall_detection_v4/fall_v4_hetero_ensemble.pt",
+  "attribution_method": "shap_gradient_explainer",
+  "num_explained_windows": 12,
+  "feature_group_importance": {
+    "xy_pos (34)": {
+      "share_pct": 48.63,
+      "mean_abs_sum": 0.05472,
+      "mean_abs_per_channel": 0.001609
+    },
+    "velocity (34)": {
+      "share_pct": 25.0,
+      "mean_abs_sum": 0.028134,
+      "mean_abs_per_channel": 0.000827
+    },
+    "confidence (17)": {
+      "share_pct": 13.53,
+      "mean_abs_sum": 0.015229,
+      "mean_abs_per_channel": 0.000896
+    },
+    "daspect (1)": {
+      "share_pct": 3.76,
+      "mean_abs_sum": 0.004236,
+      "mean_abs_per_channel": 0.004236
+    },
+    "vis_mask (17)": {
+      "share_pct": 3.3,
+      "mean_abs_sum": 0.003709,
+      "mean_abs_per_channel": 0.000218
+    },
+    "aspect_ratio (1)": {
+      "share_pct": 2.43,
+      "mean_abs_sum": 0.002738,
+      "mean_abs_per_channel": 0.002738
+    },
+    "dangle (1)": {
+      "share_pct": 1.14,
+      "mean_abs_sum": 0.001287,
+      "mean_abs_per_channel": 0.001287
+    },
+    "mean_conf (1)": {
+      "share_pct": 1.14,
+      "mean_abs_sum": 0.001278,
+      "mean_abs_per_channel": 0.001278
+    },
+    "torso_angle (1)": {
+      "share_pct": 0.9,
+      "mean_abs_sum": 0.001018,
+      "mean_abs_per_channel": 0.001018
+    },
+    "visible_frac (1)": {
+      "share_pct": 0.15,
+      "mean_abs_sum": 0.000169,
+      "mean_abs_per_channel": 0.000169
+    }
+  },
+  "fp_only_feature_group_importance": {
+    "xy_pos (34)": {
+      "share_pct": 48.74,
+      "mean_abs_sum": 0.06177,
+      "mean_abs_per_channel": 0.001817
+    },
+    "velocity (34)": {
+      "share_pct": 23.63,
+      "mean_abs_sum": 0.029954,
+      "mean_abs_per_channel": 0.000881
+    },
+    "confidence (17)": {
+      "share_pct": 14.84,
+      "mean_abs_sum": 0.018809,
+      "mean_abs_per_channel": 0.001106
+    },
+    "daspect (1)": {
+      "share_pct": 4.75,
+      "mean_abs_sum": 0.006023,
+      "mean_abs_per_channel": 0.006023
+    },
+    "aspect_ratio (1)": {
+      "share_pct": 2.96,
+      "mean_abs_sum": 0.003749,
+      "mean_abs_per_channel": 0.003749
+    },
+    "vis_mask (17)": {
+      "share_pct": 1.83,
+      "mean_abs_sum": 0.002323,
+      "mean_abs_per_channel": 0.000137
+    },
+    "dangle (1)": {
+      "share_pct": 1.13,
+      "mean_abs_sum": 0.001431,
+      "mean_abs_per_channel": 0.001431
+    },
+    "torso_angle (1)": {
+      "share_pct": 1.01,
+      "mean_abs_sum": 0.001285,
+      "mean_abs_per_channel": 0.001285
+    },
+    "mean_conf (1)": {
+      "share_pct": 1.01,
+      "mean_abs_sum": 0.001285,
+      "mean_abs_per_channel": 0.001285
+    },
+    "visible_frac (1)": {
+      "share_pct": 0.09,
+      "mean_abs_sum": 0.000115,
+      "mean_abs_per_channel": 0.000115
+    }
+  },
+  "top_joints": [
+    {
+      "joint": "R-Ankle",
+      "score": 0.008851
+    },
+    {
+      "joint": "L-Ankle",
+      "score": 0.008349
+    },
+    {
+      "joint": "R-Ear",
+      "score": 0.007132
+    },
+    {
+      "joint": "R-Wrist",
+      "score": 0.00692
+    },
+    {
+      "joint": "R-Shoulder",
+      "score": 0.006891
+    },
+    {
+      "joint": "L-Knee",
+      "score": 0.006413
+    },
+    {
+      "joint": "L-Ear",
+      "score": 0.006377
+    },
+    {
+      "joint": "R-Knee",
+      "score": 0.005967
+    }
+  ],
+  "figures": {
+    "feature_groups": "/content/fall_detection_v4/explainability/hetero_ensemble_ood/shap_feature_groups.png",
+    "coco17_joints": "/content/fall_detection_v4/explainability/hetero_ensemble_ood/shap_coco17_joints.png"
+  },
+  "cases": [
+    {
+      "bucket": "TP",
+      "index": 235,
+      "name": "TP_1",
+      "y_true": 1,
+      "prob": 0.9998,
+      "peak_attn_step": 27,
+      "peak_attn_weight": 0.1268,
+      "figure": "/content/fall_detection_v4/explainability/hetero_ensemble_ood/attn_tp_1.png"
+    },
+    {
+      "bucket": "TP",
+      "index": 339,
+      "name": "TP_2",
+      "y_true": 1,
+      "prob": 0.999,
+      "peak_attn_step": 18,
+      "peak_attn_weight": 0.0755,
+      "figure": "/content/fall_detection_v4/explainability/hetero_ensemble_ood/attn_tp_2.png"
+    },
+    {
+      "bucket": "TP",
+      "index": 279,
+      "name": "TP_3",
+      "y_true": 1,
+      "prob": 0.9987,
+      "peak_attn_step": 15,
+      "peak_attn_weight": 0.0611,
+      "figure": "/content/fall_detection_v4/explainability/hetero_ensemble_ood/attn_tp_3.png"
+    },
+    {
+      "bucket": "FP",
+      "index": 288,
+      "name": "FP_1",
+      "y_true": 0,
+      "prob": 0.8585,
+      "peak_attn_step": 18,
+      "peak_attn_weight": 0.0657,
+      "figure": "/content/fall_detection_v4/explainability/hetero_ensemble_ood/attn_fp_1.png"
+    },
+    {
+      "bucket": "FP",
+      "index": 223,
+      "name": "FP_2",
+      "y_true": 0,
+      "prob": 0.8269,
+      "peak_attn_step": 12,
+      "peak_attn_weight": 0.0542,
+      "figure": "/content/fall_detection_v4/explainability/hetero_ensemble_ood/attn_fp_2.png"
+    },
+    {
+      "bucket": "FP",
+      "index": 257,
+      "name": "FP_3",
+      "y_true": 0,
+      "prob": 0.7765,
+      "peak_attn_step": 29,
+      "peak_attn_weight": 0.0739,
+      "figure": "/content/fall_detection_v4/explainability/hetero_ensemble_ood/attn_fp_3.png"
+    },
+    {
+      "bucket": "FN",
+      "index": 31,
+      "name": "FN_1",
+      "y_true": 1,
+      "prob": 0.049,
+      "peak_attn_step": 29,
+      "peak_attn_weight": 0.0932,
+      "figure": "/content/fall_detection_v4/explainability/hetero_ensemble_ood/attn_fn_1.png"
+    },
+    {
+      "bucket": "FN",
+      "index": 169,
+      "name": "FN_2",
+      "y_true": 1,
+      "prob": 0.1477,
+      "peak_attn_step": 28,
+      "peak_attn_weight": 0.0873,
+      "figure": "/content/fall_detection_v4/explainability/hetero_ensemble_ood/attn_fn_2.png"
+    },
+    {
+      "bucket": "FN",
+      "index": 213,
+      "name": "FN_3",
+      "y_true": 1,
+      "prob": 0.158,
+      "peak_attn_step": 29,
+      "peak_attn_weight": 0.0644,
+      "figure": "/content/fall_detection_v4/explainability/hetero_ensemble_ood/attn_fn_3.png"
+    },
+    {
+      "bucket": "TN_hard",
+      "index": 192,
+      "name": "TN_hard_1",
+      "y_true": 0,
+      "prob": 0.5343,
+      "peak_attn_step": 29,
+      "peak_attn_weight": 0.1055,
+      "figure": "/content/fall_detection_v4/explainability/hetero_ensemble_ood/attn_tn_hard_1.png"
+    },
+    {
+      "bucket": "TN_hard",
+      "index": 286,
+      "name": "TN_hard_2",
+      "y_true": 0,
+      "prob": 0.519,
+      "peak_attn_step": 1,
+      "peak_attn_weight": 0.1062,
+      "figure": "/content/fall_detection_v4/explainability/hetero_ensemble_ood/attn_tn_hard_2.png"
+    },
+    {
+      "bucket": "TN_hard",
+      "index": 236,
+      "name": "TN_hard_3",
+      "y_true": 0,
+      "prob": 0.5173,
+      "peak_attn_step": 11,
+      "peak_attn_weight": 0.0927,
+      "figure": "/content/fall_detection_v4/explainability/hetero_ensemble_ood/attn_tn_hard_3.png"
+    }
+  ]
+}

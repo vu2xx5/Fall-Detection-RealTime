@@ -1,0 +1,269 @@
+{
+  "checkpoint": "/content/fall_detection_v4/fall_stgcn_v4_best.pt",
+  "attribution_method": "shap_gradient_explainer",
+  "num_explained_windows": 12,
+  "feature_group_importance": {
+    "xy_pos (34)": {
+      "share_pct": 45.63,
+      "mean_abs_sum": 0.103107,
+      "mean_abs_per_channel": 0.003033
+    },
+    "velocity (34)": {
+      "share_pct": 24.69,
+      "mean_abs_sum": 0.055795,
+      "mean_abs_per_channel": 0.001641
+    },
+    "confidence (17)": {
+      "share_pct": 17.22,
+      "mean_abs_sum": 0.038921,
+      "mean_abs_per_channel": 0.002289
+    },
+    "vis_mask (17)": {
+      "share_pct": 5.78,
+      "mean_abs_sum": 0.013067,
+      "mean_abs_per_channel": 0.000769
+    },
+    "daspect (1)": {
+      "share_pct": 2.8,
+      "mean_abs_sum": 0.006316,
+      "mean_abs_per_channel": 0.006316
+    },
+    "aspect_ratio (1)": {
+      "share_pct": 1.42,
+      "mean_abs_sum": 0.0032,
+      "mean_abs_per_channel": 0.0032
+    },
+    "mean_conf (1)": {
+      "share_pct": 0.97,
+      "mean_abs_sum": 0.002191,
+      "mean_abs_per_channel": 0.002191
+    },
+    "dangle (1)": {
+      "share_pct": 0.61,
+      "mean_abs_sum": 0.001384,
+      "mean_abs_per_channel": 0.001384
+    },
+    "torso_angle (1)": {
+      "share_pct": 0.51,
+      "mean_abs_sum": 0.001145,
+      "mean_abs_per_channel": 0.001145
+    },
+    "visible_frac (1)": {
+      "share_pct": 0.38,
+      "mean_abs_sum": 0.000853,
+      "mean_abs_per_channel": 0.000853
+    }
+  },
+  "fp_only_feature_group_importance": {
+    "xy_pos (34)": {
+      "share_pct": 46.14,
+      "mean_abs_sum": 0.106785,
+      "mean_abs_per_channel": 0.003141
+    },
+    "velocity (34)": {
+      "share_pct": 23.16,
+      "mean_abs_sum": 0.05359,
+      "mean_abs_per_channel": 0.001576
+    },
+    "confidence (17)": {
+      "share_pct": 17.77,
+      "mean_abs_sum": 0.041131,
+      "mean_abs_per_channel": 0.002419
+    },
+    "vis_mask (17)": {
+      "share_pct": 5.33,
+      "mean_abs_sum": 0.012344,
+      "mean_abs_per_channel": 0.000726
+    },
+    "daspect (1)": {
+      "share_pct": 3.27,
+      "mean_abs_sum": 0.007562,
+      "mean_abs_per_channel": 0.007562
+    },
+    "aspect_ratio (1)": {
+      "share_pct": 1.75,
+      "mean_abs_sum": 0.004049,
+      "mean_abs_per_channel": 0.004049
+    },
+    "mean_conf (1)": {
+      "share_pct": 1.04,
+      "mean_abs_sum": 0.002409,
+      "mean_abs_per_channel": 0.002409
+    },
+    "torso_angle (1)": {
+      "share_pct": 0.64,
+      "mean_abs_sum": 0.001471,
+      "mean_abs_per_channel": 0.001471
+    },
+    "dangle (1)": {
+      "share_pct": 0.61,
+      "mean_abs_sum": 0.001422,
+      "mean_abs_per_channel": 0.001422
+    },
+    "visible_frac (1)": {
+      "share_pct": 0.29,
+      "mean_abs_sum": 0.000669,
+      "mean_abs_per_channel": 0.000669
+    }
+  },
+  "top_joints": [
+    {
+      "joint": "R-Ankle",
+      "score": 0.01713
+    },
+    {
+      "joint": "R-Knee",
+      "score": 0.016032
+    },
+    {
+      "joint": "L-Ankle",
+      "score": 0.01436
+    },
+    {
+      "joint": "L-Hip",
+      "score": 0.0141
+    },
+    {
+      "joint": "L-Knee",
+      "score": 0.013934
+    },
+    {
+      "joint": "L-Shoulder",
+      "score": 0.012662
+    },
+    {
+      "joint": "R-Elbow",
+      "score": 0.012279
+    },
+    {
+      "joint": "R-Hip",
+      "score": 0.012253
+    }
+  ],
+  "figures": {
+    "feature_groups": "/content/fall_detection_v4/explainability/stgcn_ood/shap_feature_groups.png",
+    "coco17_joints": "/content/fall_detection_v4/explainability/stgcn_ood/shap_coco17_joints.png"
+  },
+  "cases": [
+    {
+      "bucket": "TP",
+      "index": 235,
+      "name": "TP_1",
+      "y_true": 1,
+      "prob": 0.9997,
+      "peak_attn_step": 27,
+      "peak_attn_weight": 0.4078,
+      "figure": "/content/fall_detection_v4/explainability/stgcn_ood/attn_tp_1.png"
+    },
+    {
+      "bucket": "TP",
+      "index": 279,
+      "name": "TP_2",
+      "y_true": 1,
+      "prob": 0.9982,
+      "peak_attn_step": 11,
+      "peak_attn_weight": 0.0931,
+      "figure": "/content/fall_detection_v4/explainability/stgcn_ood/attn_tp_2.png"
+    },
+    {
+      "bucket": "TP",
+      "index": 339,
+      "name": "TP_3",
+      "y_true": 1,
+      "prob": 0.9977,
+      "peak_attn_step": 17,
+      "peak_attn_weight": 0.2112,
+      "figure": "/content/fall_detection_v4/explainability/stgcn_ood/attn_tp_3.png"
+    },
+    {
+      "bucket": "FP",
+      "index": 417,
+      "name": "FP_1",
+      "y_true": 0,
+      "prob": 0.9834,
+      "peak_attn_step": 21,
+      "peak_attn_weight": 0.1125,
+      "figure": "/content/fall_detection_v4/explainability/stgcn_ood/attn_fp_1.png"
+    },
+    {
+      "bucket": "FP",
+      "index": 288,
+      "name": "FP_2",
+      "y_true": 0,
+      "prob": 0.98,
+      "peak_attn_step": 12,
+      "peak_attn_weight": 0.1217,
+      "figure": "/content/fall_detection_v4/explainability/stgcn_ood/attn_fp_2.png"
+    },
+    {
+      "bucket": "FP",
+      "index": 209,
+      "name": "FP_3",
+      "y_true": 0,
+      "prob": 0.9744,
+      "peak_attn_step": 13,
+      "peak_attn_weight": 0.1308,
+      "figure": "/content/fall_detection_v4/explainability/stgcn_ood/attn_fp_3.png"
+    },
+    {
+      "bucket": "FN",
+      "index": 31,
+      "name": "FN_1",
+      "y_true": 1,
+      "prob": 0.0303,
+      "peak_attn_step": 25,
+      "peak_attn_weight": 0.0741,
+      "figure": "/content/fall_detection_v4/explainability/stgcn_ood/attn_fn_1.png"
+    },
+    {
+      "bucket": "FN",
+      "index": 213,
+      "name": "FN_2",
+      "y_true": 1,
+      "prob": 0.098,
+      "peak_attn_step": 13,
+      "peak_attn_weight": 0.0657,
+      "figure": "/content/fall_detection_v4/explainability/stgcn_ood/attn_fn_2.png"
+    },
+    {
+      "bucket": "FN",
+      "index": 169,
+      "name": "FN_3",
+      "y_true": 1,
+      "prob": 0.2373,
+      "peak_attn_step": 0,
+      "peak_attn_weight": 0.1139,
+      "figure": "/content/fall_detection_v4/explainability/stgcn_ood/attn_fn_3.png"
+    },
+    {
+      "bucket": "TN_hard",
+      "index": 154,
+      "name": "TN_hard_1",
+      "y_true": 0,
+      "prob": 0.5595,
+      "peak_attn_step": 17,
+      "peak_attn_weight": 0.089,
+      "figure": "/content/fall_detection_v4/explainability/stgcn_ood/attn_tn_hard_1.png"
+    },
+    {
+      "bucket": "TN_hard",
+      "index": 244,
+      "name": "TN_hard_2",
+      "y_true": 0,
+      "prob": 0.5482,
+      "peak_attn_step": 20,
+      "peak_attn_weight": 0.1253,
+      "figure": "/content/fall_detection_v4/explainability/stgcn_ood/attn_tn_hard_2.png"
+    },
+    {
+      "bucket": "TN_hard",
+      "index": 219,
+      "name": "TN_hard_3",
+      "y_true": 0,
+      "prob": 0.546,
+      "peak_attn_step": 3,
+      "peak_attn_weight": 0.1687,
+      "figure": "/content/fall_detection_v4/explainability/stgcn_ood/attn_tn_hard_3.png"
+    }
+  ]
+}

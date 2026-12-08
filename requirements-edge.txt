@@ -1,4 +1,5 @@
-# Optional dependencies for Direction 04 (Explainability & Edge Deployment) and v3 Training
+# Optional dependencies for Edge Export, Offline Explainability (SHAP/Attention) & v4 Training
+# (On NVIDIA CUDA hosts, also install `onnxruntime-gpu>=1.18.0` and `tensorrt>=8.6.0` as needed.)
 onnx>=1.16.0
 onnxruntime>=1.18.0
 onnxscript>=0.1.0

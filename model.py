@@ -698,12 +698,15 @@ class FallBiLSTMClassifier:
                 self.checkpoint_path, map_location="cpu", weights_only=True
             )
 
+        if not isinstance(raw_ckpt, dict):
+            raise ValueError(
+                f"Invalid checkpoint format in {self.checkpoint_path}: expected a dict, "
+                f"got {type(raw_ckpt).__name__}."
+            )
         is_ensemble = bool(raw_ckpt.get("is_ensemble", False)) and bool(
             raw_ckpt.get("members")
         )
-        if not isinstance(raw_ckpt, dict) or (
-            "state_dict" not in raw_ckpt and not is_ensemble
-        ):
+        if "state_dict" not in raw_ckpt and not is_ensemble:
             raise ValueError(
                 f"Invalid checkpoint format in {self.checkpoint_path}: missing 'state_dict'."
             )
@@ -792,7 +795,16 @@ class FallBiLSTMClassifier:
 
         if is_ensemble:
             raw_members = list(raw_ckpt["members"])
-            weight_sum = sum(max(float(m.get("weight", 1.0)), 1e-6) for m in raw_members)
+
+            def _member_weight(m: dict[str, Any]) -> float:
+                # max(nan, 1e-6) returns nan -> would poison every probability to NaN -> 0.0
+                try:
+                    w = float(m.get("weight", 1.0))
+                except (TypeError, ValueError):
+                    w = 1.0
+                return max(w, 1e-6) if math.isfinite(w) else 1.0
+
+            weight_sum = sum(_member_weight(m) for m in raw_members)
             for m_dict in raw_members:
                 m_type = str(m_dict.get("model_type", model_type))
                 m_cfg = dict(m_dict.get("cfg", cfg))
@@ -824,7 +836,7 @@ class FallBiLSTMClassifier:
                 self._member_shifts.append(shift_k)
                 m_temp = float(m_dict.get("temperature", 1.0))
                 self._member_temps.append(m_temp if (math.isfinite(m_temp) and m_temp > 0.0) else 1.0)
-                self._member_weights.append(max(float(m_dict.get("weight", 1.0)), 1e-6) / weight_sum)
+                self._member_weights.append(_member_weight(m_dict) / weight_sum)
             self.model = self.members[0]
         else:
             net = create_sequence_model(

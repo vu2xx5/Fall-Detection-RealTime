@@ -85,6 +85,77 @@ def _build_sidecar_dict(clf: FallBiLSTMClassifier) -> dict[str, Any]:
     }
 
 
+def _set_onnx_meta_prop(onnx_model: Any, key: str, value: str) -> None:
+    """Set or replace a single metadata property inside an ONNX ModelProto."""
+    for prop in onnx_model.metadata_props:
+        if prop.key == key:
+            prop.value = value
+            return
+    prop = onnx_model.metadata_props.add()
+    prop.key = key
+    prop.value = value
+
+
+def _extract_embedded_onnx_meta_json(onnx_path: Path) -> str | None:
+    """Best-effort extraction of embedded `fall_meta_json` from an `.onnx` file."""
+    try:
+        import onnx
+
+        model = onnx.load(str(onnx_path), load_external_data=False)
+        for prop in model.metadata_props:
+            if prop.key == "fall_meta_json" and prop.value:
+                return str(prop.value)
+    except Exception:
+        pass
+    return None
+
+
+def quantize_onnx_int8(
+    onnx_path: str | Path,
+    output_int8_path: str | Path | None = None,
+    sidecar_dict: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Dynamically quantize an exported FP32 `.onnx` classifier to QUInt8 while preserving metadata."""
+    import onnx
+    from onnxruntime.quantization import QuantType, quantize_dynamic
+
+    src_onnx = Path(onnx_path)
+    if not src_onnx.is_file():
+        raise FileNotFoundError(f"ONNX model not found at: {src_onnx}")
+
+    int8_path = Path(output_int8_path) if output_int8_path else src_onnx.with_name(src_onnx.stem + "_int8.onnx")
+    int8_path.parent.mkdir(parents=True, exist_ok=True)
+    quantize_dynamic(
+        model_input=str(src_onnx),
+        model_output=str(int8_path),
+        weight_type=QuantType.QUInt8,
+    )
+
+    meta_payload = sidecar_dict
+    if meta_payload is None:
+        src_sidecar = metadata_sidecar_path(src_onnx)
+        if src_sidecar.is_file():
+            meta_payload = json.loads(src_sidecar.read_text(encoding="utf-8"))
+        else:
+            raw_meta = _extract_embedded_onnx_meta_json(src_onnx)
+            if raw_meta:
+                meta_payload = json.loads(raw_meta)
+
+    int8_meta_path = metadata_sidecar_path(int8_path)
+    if meta_payload is not None:
+        meta_json = json.dumps(meta_payload)
+        int8_model = onnx.load(str(int8_path))
+        _set_onnx_meta_prop(int8_model, "fall_meta_json", meta_json)
+        onnx.save(int8_model, str(int8_path))
+        int8_meta_path.write_text(json.dumps(meta_payload, indent=2), encoding="utf-8")
+
+    return {
+        "onnx_path": str(int8_path),
+        "meta_path": str(int8_meta_path) if meta_payload is not None else None,
+        "size_mb": round(int8_path.stat().st_size / (1024 * 1024), 4),
+    }
+
+
 def export_classifier_onnx(
     checkpoint_path: str | Path,
     output_onnx_path: str | Path | None = None,
@@ -100,6 +171,9 @@ def export_classifier_onnx(
     import onnx
 
     ckpt_path = Path(checkpoint_path)
+    if not ckpt_path.is_file():
+        raise FileNotFoundError(f"PyTorch checkpoint not found at: {ckpt_path}")
+
     out_onnx = Path(output_onnx_path) if output_onnx_path else ckpt_path.with_suffix(".onnx")
     out_onnx.parent.mkdir(parents=True, exist_ok=True)
 
@@ -131,9 +205,7 @@ def export_classifier_onnx(
 
     onnx_model = onnx.load(str(out_onnx))
     onnx.checker.check_model(onnx_model)
-    prop = onnx_model.metadata_props.add()
-    prop.key = "fall_meta_json"
-    prop.value = sidecar_json
+    _set_onnx_meta_prop(onnx_model, "fall_meta_json", sidecar_json)
     onnx.save(onnx_model, str(out_onnx))
 
     sidecar_path = metadata_sidecar_path(out_onnx)
@@ -172,23 +244,15 @@ def export_classifier_onnx(
             )
 
     if quantize_int8:
-        from onnxruntime.quantization import QuantType, quantize_dynamic
-
-        int8_path = out_onnx.with_name(out_onnx.stem + "_int8.onnx")
-        quantize_dynamic(
-            model_input=str(out_onnx),
-            model_output=str(int8_path),
-            weight_type=QuantType.QUInt8,
-        )
-        metadata_sidecar_path(int8_path).write_text(json.dumps(sidecar_dict, indent=2), encoding="utf-8")
+        int8_info = quantize_onnx_int8(out_onnx, sidecar_dict=sidecar_dict)
+        int8_path = Path(int8_info["onnx_path"])
         int8_clf = OnnxFallClassifier(int8_path, device="cpu")
         rng = np.random.default_rng(42)
         test_x = rng.normal(0.0, 1.0, size=(32, clf.meta.seq_len, clf.meta.feature_dim)).astype(np.float32)
         pt_p = clf.predict_standardized_batch(test_x)
         q_p = int8_clf.predict_standardized_batch(test_x)
         result["int8"] = {
-            "onnx_path": str(int8_path),
-            "size_mb": round(int8_path.stat().st_size / (1024 * 1024), 4),
+            **int8_info,
             "max_prob_diff_vs_fp32": float(np.max(np.abs(pt_p - q_p))),
             "mean_prob_diff_vs_fp32": float(np.mean(np.abs(pt_p - q_p))),
         }
@@ -214,26 +278,39 @@ def export_classifier_tensorrt(
             "TensorRT engine export requires an NVIDIA CUDA GPU. "
             "Run this step on Google Colab T4 or an NVIDIA edge device."
         )
+    src_onnx = Path(onnx_path)
+    if not src_onnx.is_file():
+        raise FileNotFoundError(f"ONNX model not found at: {src_onnx}")
+
     import tensorrt as trt
 
-    src_onnx = Path(onnx_path)
     out_engine = Path(output_engine_path) if output_engine_path else src_onnx.with_suffix(".engine")
     out_engine.parent.mkdir(parents=True, exist_ok=True)
 
     sidecar_src = metadata_sidecar_path(src_onnx)
+    sidecar_text: str | None = None
     if sidecar_src.is_file():
-        meta_dict = json.loads(sidecar_src.read_text(encoding="utf-8"))
+        sidecar_text = sidecar_src.read_text(encoding="utf-8")
+        meta_dict = json.loads(sidecar_text)
         seq_len = int(meta_dict.get("seq_len", 30))
         feature_dim = int(meta_dict.get("feature_dim", 108))
-        metadata_sidecar_path(out_engine).write_text(
-            sidecar_src.read_text(encoding="utf-8"), encoding="utf-8"
-        )
     else:
-        seq_len, feature_dim = 30, 108
+        embedded_raw = _extract_embedded_onnx_meta_json(src_onnx)
+        if embedded_raw:
+            meta_dict = json.loads(embedded_raw)
+            sidecar_text = json.dumps(meta_dict, indent=2)
+            seq_len = int(meta_dict.get("seq_len", 30))
+            feature_dim = int(meta_dict.get("feature_dim", 108))
+        else:
+            seq_len, feature_dim = 30, 108
 
     trt_logger = trt.Logger(trt.Logger.WARNING)
     builder = trt.Builder(trt_logger)
-    network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.EXPLICIT_BATCH))
+    # TensorRT 10.x removed EXPLICIT_BATCH (explicit batch is now mandatory/default)
+    ndc_flag = getattr(trt, "NetworkDefinitionCreationFlag", None)
+    explicit_flag = getattr(ndc_flag, "EXPLICIT_BATCH", None) if ndc_flag is not None else None
+    net_flags = (1 << int(explicit_flag)) if explicit_flag is not None else 0
+    network = builder.create_network(net_flags)
     parser = trt.OnnxParser(network, trt_logger)
 
     parsed = parser.parse(src_onnx.read_bytes())
@@ -242,32 +319,58 @@ def export_classifier_tensorrt(
         raise RuntimeError(f"TensorRT ONNX parse failed: {errors}")
 
     config = builder.create_builder_config()
-    if hasattr(config, "set_memory_pool_limit"):
-        config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, workspace_mb * (1 << 20))
-    else:
-        config.max_workspace_size = workspace_mb * (1 << 20)
-    if fp16 and builder.platform_has_fast_fp16:
+    workspace_bytes = max(1, int(workspace_mb)) * (1 << 20)
+    if hasattr(config, "set_memory_pool_limit") and hasattr(trt, "MemoryPoolType"):
+        config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, workspace_bytes)
+    elif hasattr(config, "max_workspace_size"):
+        config.max_workspace_size = workspace_bytes
+    has_fast_fp16 = bool(getattr(builder, "platform_has_fast_fp16", False))
+    if fp16 and has_fast_fp16 and hasattr(trt, "BuilderFlag") and hasattr(trt.BuilderFlag, "FP16"):
         config.set_flag(trt.BuilderFlag.FP16)
 
+    if getattr(network, "num_inputs", 1) < 1:
+        raise RuntimeError(f"TensorRT parsed ONNX graph has no inputs: {src_onnx}")
     profile = builder.create_optimization_profile()
     input_name = network.get_input(0).name
+    eff_max_batch = max(1, int(max_batch))
+    eff_opt_batch = min(max(1, int(opt_batch)), eff_max_batch)
     profile.set_shape(
         input_name,
         min=(1, seq_len, feature_dim),
-        opt=(opt_batch, seq_len, feature_dim),
-        max=(max_batch, seq_len, feature_dim),
+        opt=(eff_opt_batch, seq_len, feature_dim),
+        max=(eff_max_batch, seq_len, feature_dim),
     )
     config.add_optimization_profile(profile)
 
-    serialized = builder.build_serialized_network(network, config)
-    if serialized is None:
-        raise RuntimeError("TensorRT build_serialized_network returned None.")
-    out_engine.write_bytes(bytes(serialized))
+    if hasattr(builder, "build_serialized_network"):
+        serialized = builder.build_serialized_network(network, config)
+        if serialized is None:
+            raise RuntimeError("TensorRT build_serialized_network returned None.")
+        engine_bytes = bytes(serialized)
+    elif hasattr(builder, "build_engine"):
+        engine = builder.build_engine(network, config)
+        if engine is None:
+            raise RuntimeError("TensorRT build_engine returned None.")
+        serialized = engine.serialize()
+        if serialized is None:
+            raise RuntimeError("TensorRT engine.serialize() returned None.")
+        engine_bytes = bytes(serialized)
+    else:
+        raise RuntimeError(
+            "TensorRT builder supports neither build_serialized_network nor build_engine."
+        )
+    out_engine.write_bytes(engine_bytes)
+
+    sidecar_dst = metadata_sidecar_path(out_engine)
+    if sidecar_text is not None:
+        same_sidecar = sidecar_src.is_file() and sidecar_dst.resolve() == sidecar_src.resolve()
+        if not same_sidecar:
+            sidecar_dst.write_text(sidecar_text, encoding="utf-8")
 
     return {
         "engine_path": str(out_engine),
-        "meta_path": str(metadata_sidecar_path(out_engine)),
-        "fp16": bool(fp16 and builder.platform_has_fast_fp16),
+        "meta_path": str(sidecar_dst) if sidecar_dst.is_file() else None,
+        "fp16": bool(fp16 and has_fast_fp16),
         "size_mb": round(out_engine.stat().st_size / (1024 * 1024), 4),
     }
 
@@ -300,36 +403,99 @@ def main() -> None:
     parser.add_argument("--format", choices=["onnx", "tensorrt", "both"], default="onnx")
     parser.add_argument("--opset", type=int, default=17)
     parser.add_argument("--quantize-int8", action="store_true")
-    parser.add_argument("--fp16", action="store_true", default=True)
+    parser.add_argument("--fp16", dest="fp16", action="store_true", default=True)
+    parser.add_argument("--no-fp16", dest="fp16", action="store_false", help="Disable TensorRT FP16 precision.")
     parser.add_argument("--export-yolo", type=str, default=None, help="Optional YOLOv11-Pose .pt path to export")
     parser.add_argument("--imgsz", type=int, default=640)
     args = parser.parse_args()
 
+    if args.opset < 11:
+        parser.error(f"--opset must be >= 11 (got {args.opset}).")
+    if args.imgsz < 32:
+        parser.error(f"--imgsz must be >= 32 (got {args.imgsz}).")
+
     logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
     summary: dict[str, Any] = {}
 
-    onnx_out = args.output if (args.output and args.output.endswith(".onnx")) else None
-    onnx_res = export_classifier_onnx(
-        checkpoint_path=args.checkpoint,
-        output_onnx_path=onnx_out,
-        opset=args.opset,
-        verify_parity=True,
-        quantize_int8=args.quantize_int8,
-    )
-    summary["classifier_onnx"] = onnx_res
+    ckpt_str = str(args.checkpoint).strip()
+    if not ckpt_str:
+        parser.error("--checkpoint cannot be empty.")
 
-    if args.format in ("tensorrt", "both"):
-        eng_out = args.output if (args.output and args.output.endswith(".engine")) else None
-        summary["classifier_tensorrt"] = export_classifier_tensorrt(
-            onnx_path=onnx_res["onnx_path"],
-            output_engine_path=eng_out,
-            fp16=args.fp16,
+    out_str = args.output.strip() if args.output else None
+    out_lower = out_str.lower() if out_str else ""
+    onnx_out = out_str if out_lower.endswith(".onnx") else None
+    eng_out = out_str if out_lower.endswith((".engine", ".trt", ".plan")) else None
+    if out_str and args.format == "onnx" and onnx_out is None:
+        parser.error(f"--output must end with '.onnx' when --format onnx (got {out_str!r}).")
+    if out_str and args.format == "tensorrt" and eng_out is None:
+        parser.error(
+            f"--output must end with '.engine'/'.trt'/'.plan' when --format tensorrt (got {out_str!r})."
         )
+
+    ckpt_path = Path(ckpt_str)
+    if ckpt_str.lower().endswith(".onnx"):
+        sibling_pt = ckpt_path.with_suffix(".pt")
+        if args.format == "tensorrt":
+            summary["classifier_tensorrt"] = export_classifier_tensorrt(
+                onnx_path=ckpt_str,
+                output_engine_path=eng_out,
+                fp16=args.fp16,
+            )
+        elif sibling_pt.is_file():
+            onnx_res = export_classifier_onnx(
+                checkpoint_path=sibling_pt,
+                output_onnx_path=onnx_out or ckpt_path,
+                opset=args.opset,
+                verify_parity=True,
+                quantize_int8=args.quantize_int8,
+            )
+            summary["classifier_onnx"] = onnx_res
+            if args.format == "both":
+                summary["classifier_tensorrt"] = export_classifier_tensorrt(
+                    onnx_path=onnx_res["onnx_path"],
+                    output_engine_path=eng_out,
+                    fp16=args.fp16,
+                )
+        elif args.quantize_int8:
+            summary["classifier_int8"] = quantize_onnx_int8(ckpt_path, output_int8_path=onnx_out)
+            if args.format == "both":
+                summary["classifier_tensorrt"] = export_classifier_tensorrt(
+                    onnx_path=ckpt_path,
+                    output_engine_path=eng_out,
+                    fp16=args.fp16,
+                )
+        elif args.format == "both":
+            summary["classifier_tensorrt"] = export_classifier_tensorrt(
+                onnx_path=ckpt_path,
+                output_engine_path=eng_out,
+                fp16=args.fp16,
+            )
+        else:
+            parser.error(
+                f"Cannot export ONNX from ONNX input {ckpt_str!r} without sibling .pt {sibling_pt!s} "
+                "(pass --quantize-int8 or --format tensorrt)."
+            )
+    else:
+        onnx_res = export_classifier_onnx(
+            checkpoint_path=ckpt_path,
+            output_onnx_path=onnx_out,
+            opset=args.opset,
+            verify_parity=True,
+            quantize_int8=args.quantize_int8,
+        )
+        summary["classifier_onnx"] = onnx_res
+
+        if args.format in ("tensorrt", "both"):
+            summary["classifier_tensorrt"] = export_classifier_tensorrt(
+                onnx_path=onnx_res["onnx_path"],
+                output_engine_path=eng_out,
+                fp16=args.fp16,
+            )
 
     if args.export_yolo:
         if args.format in ("onnx", "both"):
             summary["yolo_onnx"] = export_yolo_edge(
-                args.export_yolo, fmt="onnx", imgsz=args.imgsz
+                args.export_yolo, fmt="onnx", imgsz=args.imgsz, opset=args.opset
             )
         if args.format in ("tensorrt", "both"):
             summary["yolo_tensorrt"] = export_yolo_edge(

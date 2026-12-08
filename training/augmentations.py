@@ -42,7 +42,8 @@ def raw52_to_aspect_kpts(
     a = seq[:, :51].reshape(t, 17, 3)
     xy_norm = a[..., :2]
     conf = a[..., 2].copy()
-    aspect = np.maximum(seq[:, 51:52], 1e-4)  # (T, 1)
+    raw_aspect = np.nan_to_num(seq[:, 51:52], nan=1.0, posinf=5.0, neginf=1e-4)
+    aspect = np.maximum(raw_aspect, 1e-4)  # (T, 1)
 
     valid = (conf >= min_conf) & np.isfinite(xy_norm[..., 0]) & np.isfinite(xy_norm[..., 1])
     # Mark completely empty frames as invalid even if stale noise exists
@@ -254,7 +255,8 @@ def apply_domain_augmentation(
 
     # 6. Short motion-blur / dropped-frame simulation (repeat previous or blank 1-2 frames)
     if gen.random() < aug_cfg.p_frame_drop and t >= 8 and aug_cfg.max_dropped_frames >= 1:
-        n_glitch = int(gen.integers(1, aug_cfg.max_dropped_frames + 1))
+        max_drop = min(int(aug_cfg.max_dropped_frames), max(1, t - 4))
+        n_glitch = int(gen.integers(1, max_drop + 1))
         g_start = int(gen.integers(2, max(3, t - n_glitch - 1)))
         if gen.random() < 0.5:
             # Stale/frozen frame due to tracker hold

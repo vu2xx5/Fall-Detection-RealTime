@@ -1022,21 +1022,28 @@ def test_visualizer_empty_persons_and_frame_immutability() -> None:
 
 def test_visualizer_all_person_statuses_and_fall_banner() -> None:
     """
-    Verify all 6 PersonStatus values render cleanly, and the top-right red alert banner
-    appears ONLY when at least one person is in PersonStatus.FALL_CONFIRMED.
+    Verify all PersonStatus values render cleanly, and the top-right red alert banner
+    appears ONLY for confirmed-fall statuses (FALL_CONFIRMED, PIT_FALL_CONFIRMED,
+    OCCLUDED_FALL_CONFIRMED) and NEVER for non-fall statuses.
     """
     base = np.full((480, 640, 3), 100, dtype=np.uint8)
     kpts = make_pose(tilt_deg=0.0, cx=120.0, ankle_y=360.0)
     bbox = bbox_from_kpts(kpts)
 
-    # Render each non-fall status individually -> NO red alert banner in top-right
+    confirmed_fall_statuses = {
+        PersonStatus.FALL_CONFIRMED,
+        PersonStatus.PIT_FALL_CONFIRMED,
+        PersonStatus.OCCLUDED_FALL_CONFIRMED,
+    }
+
+    # Render each status individually -> red alert banner ONLY on confirmed-fall statuses
     for status in PersonStatus:
         p = PersonRenderInfo(
             person_id=1,
             bbox_xyxy=bbox,
             keypoints=kpts,
             status=status,
-            probability=0.88 if status == PersonStatus.FALL_CONFIRMED else 0.35,
+            probability=0.88 if status in confirmed_fall_statuses else 0.35,
             detail_note=f"note_{status.name}",
         )
         out = render_frame_overlay(
@@ -1050,8 +1057,10 @@ def test_visualizer_all_person_statuses_and_fall_banner() -> None:
         )
         top_right = out[10:45, 340:630]
         red_pixels = int(np.sum((top_right[:, :, 2] > 200) & (top_right[:, :, 0] < 60)))
-        if status == PersonStatus.FALL_CONFIRMED:
-            assert red_pixels > 500, f"Expected red FALL CONFIRMED banner, got only {red_pixels} red px"
+        if status in confirmed_fall_statuses:
+            assert red_pixels > 500, (
+                f"Expected red alert banner for {status.name}, got only {red_pixels} red px"
+            )
         else:
             assert red_pixels == 0, f"Unexpected red banner pixels ({red_pixels}) for status {status.name}"
 

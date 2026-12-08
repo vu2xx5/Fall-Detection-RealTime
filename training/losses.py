@@ -32,6 +32,8 @@ class AsymmetricFocalHNMWithLogitsLoss(nn.Module):
     def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
         logits = logits.reshape(-1)
         targets = targets.reshape(-1).to(dtype=logits.dtype)
+        if logits.numel() == 0:
+            return logits.sum() * 0.0
         eps = float(self.cfg.label_smoothing)
         if eps > 0.0:
             smooth_targets = targets * (1.0 - eps) + 0.5 * eps
@@ -66,7 +68,7 @@ class AsymmetricFocalHNMWithLogitsLoss(nn.Module):
                 if n_neg >= 2:
                     neg_indices = torch.nonzero(neg_mask, as_tuple=False).reshape(-1)
                     neg_probs = torch.sigmoid(logits[neg_indices])
-                    k_hard = max(1, int(round(n_neg * float(self.cfg.ohem_neg_top_ratio))))
+                    k_hard = max(1, min(n_neg, int(round(n_neg * float(self.cfg.ohem_neg_top_ratio)))))
                     _, top_local = torch.topk(neg_probs, k=k_hard, largest=True, sorted=False)
                     weights[neg_indices] = float(self.cfg.ohem_easy_weight)
                     weights[neg_indices[top_local]] = float(self.cfg.ohem_hard_weight)
@@ -84,13 +86,18 @@ class TemperatureScaler(nn.Module):
 
     @property
     def temperature(self) -> float:
-        return float(torch.clamp(torch.exp(self.log_temp), min=0.25, max=10.0).item())
+        val = float(torch.clamp(torch.exp(self.log_temp), min=0.25, max=10.0).item())
+        return val if np.isfinite(val) else 1.0
 
     def fit(self, val_logits: np.ndarray, val_labels: np.ndarray, max_iter: int = 100) -> float:
         """Fit temperature on validation logits using L-BFGS minimizing NLL."""
-        logits_t = torch.as_tensor(np.asarray(val_logits, dtype=np.float32).reshape(-1))
-        labels_t = torch.as_tensor(np.asarray(val_labels, dtype=np.float32).reshape(-1))
+        raw_logits = np.asarray(val_logits, dtype=np.float32).reshape(-1)
+        raw_labels = np.asarray(val_labels, dtype=np.float32).reshape(-1)
+        finite_mask = np.isfinite(raw_logits) & np.isfinite(raw_labels)
+        logits_t = torch.as_tensor(raw_logits[finite_mask])
+        labels_t = torch.as_tensor(raw_labels[finite_mask])
         if logits_t.numel() < 4 or len(torch.unique(labels_t)) < 2:
+            self.log_temp.data.fill_(0.0)
             return 1.0
 
         self.log_temp.data.fill_(0.0)
@@ -104,10 +111,14 @@ class TemperatureScaler(nn.Module):
             return loss
 
         optimizer.step(_closure)
+        if not torch.isfinite(self.log_temp).all():
+            self.log_temp.data.fill_(0.0)
+            return 1.0
         return self.temperature
 
     def predict_proba(self, logits: np.ndarray) -> np.ndarray:
-        scaled = np.asarray(logits, dtype=np.float64) / max(self.temperature, 1e-4)
+        raw = np.nan_to_num(np.asarray(logits, dtype=np.float64), nan=0.0, posinf=40.0, neginf=-40.0)
+        scaled = raw / max(self.temperature, 1e-4)
         scaled = np.clip(scaled, -40.0, 40.0)
         return (1.0 / (1.0 + np.exp(-scaled))).astype(np.float32)
 
@@ -136,7 +147,7 @@ def choose_threshold_precision_aware(
     optionally enforcing `event_recall >= min_event_recall` across positive video groups.
     """
     y_arr = np.asarray(y, dtype=np.int64).reshape(-1)
-    p_arr = np.asarray(probs, dtype=np.float32).reshape(-1)
+    p_arr = np.nan_to_num(np.asarray(probs, dtype=np.float32).reshape(-1), nan=0.0, posinf=1.0, neginf=0.0)
     if len(y_arr) == 0 or len(np.unique(y_arr)) < 2:
         return 0.5
 

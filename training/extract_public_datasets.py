@@ -16,11 +16,13 @@ import argparse
 import glob
 import json
 import logging
+import math
 import os
 import pickle
 import re
 import shutil
 import subprocess
+import sys
 import urllib.parse
 import urllib.request
 import zipfile
@@ -30,6 +32,10 @@ from typing import Any, Iterator
 import cv2
 import numpy as np
 import pandas as pd
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
 from features import RAW_DIM, normalize_frame
 from model import resolve_device
@@ -110,6 +116,8 @@ def _select_primary_person_kpts(result: Any) -> np.ndarray:
         return np.zeros((17, 3), dtype=np.float32)
     # Pick person with largest mean keypoint confidence (matches single-subject benchmark videos)
     scores = np.nanmean(kpts_all[:, :17, 2], axis=1)
+    if not np.any(np.isfinite(scores)):
+        return np.zeros((17, 3), dtype=np.float32)
     best_idx = int(np.nanargmax(scores))
     return kpts_all[best_idx, :17, :3]
 
@@ -146,7 +154,7 @@ def _probe_video_wh(video_path: Path) -> tuple[int, int] | None:
             return None
         w = int(streams[0].get("width", 0))
         h = int(streams[0].get("height", 0))
-        if w > 0 and h > 0:
+        if 0 < w <= 16384 and 0 < h <= 16384:
             return w, h
     except Exception as exc:
         logger.debug("ffprobe failed for %s: %s", video_path, exc)
@@ -272,7 +280,7 @@ def extract_video_raw52(
             return
         results = pose_model.predict(
             source=batch_frames, imgsz=imgsz, conf=det_conf, device=dev_str, verbose=False
-        )
+        ) or []
         for idx_f, res in zip(batch_indices, results):
             kpts = _select_primary_person_kpts(res)
             sampled_indices.append(idx_f)
@@ -417,9 +425,14 @@ def safer_pkl_to_windows(
         sc = np.asarray(ann["keypoint_score"], dtype=np.float32)
         lbl = np.asarray(ann["labels"], dtype=np.int64)
         if kp.ndim == 4:
-            p_idx = int(np.nanargmax(np.nanmean(sc, axis=(1, 2))))
+            if kp.shape[0] == 0 or sc.shape[0] == 0:
+                continue
+            p_scores = np.nanmean(sc, axis=(1, 2))
+            p_idx = int(np.nanargmax(p_scores)) if np.any(np.isfinite(p_scores)) else 0
             kp, sc = kp[p_idx], sc[p_idx]
         t = min(len(kp), len(sc), len(lbl))
+        if t == 0:
+            continue
         kpts_t = np.concatenate([kp[:t, :17, :2], sc[:t, :17, None]], axis=-1)
         raw_frames = np.stack([normalize_frame(x) for x in kpts_t], axis=0)
         bin_lbl = np.isin(lbl[:t], FALL_LABEL_IDS).astype(np.int64)
@@ -456,9 +469,14 @@ def safer_pkl_to_video_sequences(pkl_path: str | Path) -> list[dict[str, Any]]:
         sc = np.asarray(ann["keypoint_score"], dtype=np.float32)
         lbl = np.asarray(ann["labels"], dtype=np.int64)
         if kp.ndim == 4:
-            p_idx = int(np.nanargmax(np.nanmean(sc, axis=(1, 2))))
+            if kp.shape[0] == 0 or sc.shape[0] == 0:
+                continue
+            p_scores = np.nanmean(sc, axis=(1, 2))
+            p_idx = int(np.nanargmax(p_scores)) if np.any(np.isfinite(p_scores)) else 0
             kp, sc = kp[p_idx], sc[p_idx]
         t = min(len(kp), len(sc), len(lbl))
+        if t == 0:
+            continue
         kpts_t = np.concatenate([kp[:t, :17, :2], sc[:t, :17, None]], axis=-1).astype(np.float32)
         bin_lbl = np.isin(lbl[:t], FALL_LABEL_IDS).astype(np.int64)
         stem = re.sub(r"(_d\d+|_Camera_\d+|_cam\d+)$", "", Path(ann["frame_dir"]).stem)
@@ -1159,7 +1177,8 @@ def extract_gmdcsa24_to_npz(
 def _compute_raw52_torso_angle_and_aspect(raw52: np.ndarray, min_conf: float = 0.20) -> tuple[float, float, int, float]:
     """Quick geometry audit on a 52-dim normalized pose for label-noise safety filtering."""
     kpts = raw52[:51].reshape(17, 3)
-    aspect = float(raw52[51])
+    raw_asp = float(raw52[51])
+    aspect = raw_asp if math.isfinite(raw_asp) else 0.0
     valid = kpts[:, 2] >= min_conf
     n_valid = int(valid.sum())
     mean_c = float(kpts[valid, 2].mean()) if n_valid > 0 else 0.0
@@ -1249,6 +1268,9 @@ def extract_multiperson_outdoor_tracks_raw52(
             ):
                 tids = res.boxes.id.detach().cpu().numpy().reshape(-1)
                 kpts_all = res.keypoints.data.detach().cpu().numpy().astype(np.float32)
+                if kpts_all.ndim != 3 or kpts_all.shape[1] < 17 or kpts_all.shape[2] < 3:
+                    f_idx += 1
+                    continue
                 n = min(len(tids), len(kpts_all))
                 for i in range(n):
                     if not np.isfinite(tids[i]):

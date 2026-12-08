@@ -7,6 +7,7 @@ model checkpoint paths, and default video input source.
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import re
 from dataclasses import dataclass, field
@@ -37,7 +38,9 @@ def _load_dotenv(env_path: Path) -> None:
     if not env_path.is_file():
         return
     try:
-        content = env_path.read_text(encoding="utf-8")
+        # utf-8-sig strips a leading BOM (Windows Notepad) which would otherwise corrupt the
+        # first key into "\ufeffTELEGRAM_BOT_TOKEN" and silently disable alerts.
+        content = env_path.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeError):
         return
     for raw_line in content.splitlines():
@@ -67,7 +70,126 @@ TELEGRAM_BOT_TOKEN: str = os.getenv("TELEGRAM_BOT_TOKEN", "YOUR_TELEGRAM_BOT_TOK
 TELEGRAM_CHAT_ID: str = os.getenv("TELEGRAM_CHAT_ID", "YOUR_TELEGRAM_CHAT_ID")
 
 # 2. Model Checkpoint Paths
-BILSTM_CHECKPOINT_PATH: str = str(PROJECT_DIR / "fall_bilstm_v2.pt")
+# Legacy v2 ImprovedBiLSTM checkpoint (always tracked in Git -> universal fallback on fresh clones)
+LEGACY_V2_CHECKPOINT_PATH: str = str(PROJECT_DIR / "fall_bilstm_v2.pt")
+
+# v4 deployment profiles (`python3 main.py --model-profile <name>`). Candidates are relative to
+# PROJECT_DIR and listed in priority order; the trailing `fall_bilstm_v2.pt` entry is the safe
+# fallback used when the gitignored `models/v4/` weights are not downloaded locally.
+DEFAULT_MODEL_PROFILE: str = "auto"
+MODEL_PROFILES: dict[str, tuple[str, ...]] = {
+    # All-in-One 2-Stage Adaptive Cascade:
+    # Stage 1 ST-GCN v4 fast gate (~3.15 ms) -> Stage 2 9-member Heterogeneous Ensemble
+    # (thr=0.5582) + lazy Apple MPS acceleration for escalated batches >= 3 people.
+    "auto": (
+        "models/v4/fall_v4_hetero_ensemble.onnx",
+        "models/v4/fall_v4_hetero_ensemble.pt",
+        "fall_bilstm_v2.pt",
+    ),
+    # 9-member heterogeneous ensemble (BiLSTM + ST-GCN + Transformer), thr=0.5582, ~14 ms CPU
+    "accurate": (
+        "models/v4/fall_v4_hetero_ensemble.onnx",
+        "models/v4/fall_v4_hetero_ensemble.pt",
+        "fall_bilstm_v2.pt",
+    ),
+    # Single ST-GCN v4, thr=0.5863, ~3 ms CPU
+    "fast": (
+        "models/v4/fall_stgcn_v4_best.onnx",
+        "models/v4/fall_stgcn_v4_best.pt",
+        "fall_bilstm_v2.pt",
+    ),
+    # Single Skeleton Transformer v4, thr=0.4999, ~0.5 ms CPU
+    "ultra-fast": (
+        "models/v4/fall_skeleton_transformer_v4_best.onnx",
+        "models/v4/fall_skeleton_transformer_v4_best.pt",
+        "fall_bilstm_v2.pt",
+    ),
+    # Original v2 ImprovedBiLSTM, thr=0.4581
+    "legacy-v2": ("fall_bilstm_v2.pt",),
+}
+MODEL_PROFILE_ALIASES: dict[str, str] = {
+    "all-in-one": "auto",
+}
+
+# Classifier file-suffix preference per runtime backend (see edge_runtime.load_fall_classifier)
+_BACKEND_SUFFIX_PREFERENCE: dict[str, tuple[str, ...]] = {
+    "auto": (".onnx", ".pt"),
+    "onnx": (".onnx", ".pt"),
+    "pytorch": (".pt",),
+    "tensorrt": (".engine", ".trt", ".plan", ".onnx"),
+}
+_MODEL_SUFFIXES: tuple[str, ...] = (".onnx", ".pt", ".engine", ".trt", ".plan")
+
+
+def _onnxruntime_available() -> bool:
+    try:
+        return importlib.util.find_spec("onnxruntime") is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def resolve_default_checkpoint(
+    profile: str = DEFAULT_MODEL_PROFILE,
+    backend: str = "auto",
+    base_dir: Path | str | None = None,
+) -> str:
+    """
+    Resolve the classifier checkpoint for a deployment `profile` and runtime `backend`.
+
+    Resolution order:
+      1. The profile's v4 model stems (`models/v4/...`), trying file suffixes in backend order:
+         `auto` -> .onnx then .pt (.pt only if onnxruntime is not installed),
+         `onnx` -> .onnx then .pt, `pytorch` -> .pt, `tensorrt` -> .engine/.trt/.plan then .onnx.
+      2. Any remaining non-v4 candidate that exists (e.g. `fall_bilstm_v2.pt`).
+      3. The profile's final candidate path even if missing (the loader then raises a clear
+         FileNotFoundError naming it) — so fresh clones without `models/v4/` never crash here.
+
+    Raises:
+        ValueError: unknown `profile` or `backend`.
+    """
+    prof = str(profile or "").strip().lower()
+    prof = MODEL_PROFILE_ALIASES.get(prof, prof)
+    if prof not in MODEL_PROFILES:
+        raise ValueError(
+            f"Unknown model profile {profile!r}. Choose from: {', '.join(MODEL_PROFILES)}."
+        )
+    req_backend = str(backend or "auto").strip().lower()
+    if req_backend not in _BACKEND_SUFFIX_PREFERENCE:
+        raise ValueError(
+            f"Unknown backend {backend!r}. Choose from: {', '.join(_BACKEND_SUFFIX_PREFERENCE)}."
+        )
+
+    root = Path(base_dir) if base_dir is not None else PROJECT_DIR
+    candidates = MODEL_PROFILES[prof]
+    v4_candidates = [c for c in candidates if Path(c).parts[:2] == ("models", "v4")]
+    legacy_candidates = [c for c in candidates if c not in v4_candidates]
+
+    suffixes = _BACKEND_SUFFIX_PREFERENCE[req_backend]
+    if req_backend == "auto" and not _onnxruntime_available():
+        suffixes = (".pt",)
+
+    # Unique v4 stems in declared priority order (e.g. models/v4/fall_v4_hetero_ensemble)
+    stems: list[Path] = []
+    for cand in v4_candidates:
+        cand_path = Path(cand)
+        stem = cand_path.with_suffix("") if cand_path.suffix.lower() in _MODEL_SUFFIXES else cand_path
+        if stem not in stems:
+            stems.append(stem)
+    for suffix in suffixes:
+        for stem in stems:
+            target = root / stem.with_suffix(suffix)
+            if target.is_file():
+                return str(target)
+
+    for cand in legacy_candidates:
+        target = root / cand
+        if target.is_file():
+            return str(target)
+
+    return str(root / candidates[-1])
+
+
+BILSTM_CHECKPOINT_PATH: str = resolve_default_checkpoint(DEFAULT_MODEL_PROFILE)
 # Prefer stronger yolo11s-pose.pt if available locally; fall back cleanly to base yolo11n-pose.pt
 _PREFERRED_YOLO_WEIGHTS = PROJECT_DIR / "yolo11s-pose.pt"
 YOLO_POSE_WEIGHTS: str = str(
@@ -124,13 +246,17 @@ class PoseTrackingConfig:
 
 @dataclass
 class BiLSTMConfig:
-    """BiLSTM checkpoint & sliding-window inference settings."""
+    """Fall sequence classifier checkpoint, cascade & sliding-window inference settings."""
 
+    # Default: v4 `auto` All-in-One cascade (resolves accurate v4 checkpoint when `models/v4/`
+    # exists, else falls back cleanly to `fall_bilstm_v2.pt`)
     checkpoint_path: str = BILSTM_CHECKPOINT_PATH
+    # Deployment profile the checkpoint was resolved from ("custom" for explicit --checkpoint)
+    model_profile: str = DEFAULT_MODEL_PROFILE
     # Runtime inference backend: "auto" (by extension), "pytorch", "onnx", or "tensorrt"
     backend: str = "auto"
-    # None = automatically use metadata stored inside fall_bilstm_v2.pt
-    # (threshold=0.4581, seq_len=30, frame_stride=2, in_dim=108, hidden=96, dropout=0.35)
+    # None = automatically use metadata stored inside the checkpoint / `.meta.json` sidecar
+    # (v4 auto/accurate: threshold=0.5582; v2: threshold=0.4581; seq_len=30, frame_stride=2, in_dim=108)
     override_threshold: float | None = None
     override_seq_len: int | None = None
     override_frame_stride: int | None = None
@@ -138,6 +264,11 @@ class BiLSTMConfig:
     # until full 30-frame window is filled: 3 strided steps = ~0.13s at 30 FPS — just enough
     # for non-zero velocity & 2nd-order acceleration without showing a sluggish WARMUP phase)
     min_warmup_steps: int = 3
+    # All-in-One (`auto`) 2-Stage Cascade settings:
+    # Stage-1 ST-GCN probability threshold above which Stage-2 9-model ensemble runs
+    cascade_gate_threshold: float = 0.20
+    # When Stage-2 escalated batch >= threshold and Apple MPS + `.pt` exist, lazily run Stage 2 on MPS
+    mps_batch_threshold: int = 3
 
 
 @dataclass
@@ -194,12 +325,14 @@ class AntiADLConfig:
 @dataclass
 class PitFallConfig:
     """
-    Early-Plunge Vertical Drop (`PIT_FALL`) & Post-Collapse Static Occlusion (`OCCLUDED_FALL`)
-    detector settings — enabled by default for both indoor rooms and outdoor streets.
+    Early-Plunge Vertical Drop (`PIT_FALL`), Post-Collapse Static Occlusion (`OCCLUDED_FALL`),
+    and High-Energy Crash-to-Ground Collapse (Branch 4A) detector settings — enabled by
+    default for both indoor rooms and outdoor streets.
 
     Runs at native camera FPS from the 3rd valid frame (~0.10-0.20s, bypassing the 8-step
-    BiLSTM warmup barrier) to catch drivers stepping out of vehicles into open sewers/pits
-    and violent falls disappearing beneath parked cars or stationary tables.
+    BiLSTM warmup barrier) to catch drivers stepping out of vehicles into open sewers/pits,
+    violent falls disappearing beneath parked cars or stationary tables, and camera-angle-
+    invariant high-energy crashes collapsing onto open road.
     """
 
     enabled: bool = True
@@ -219,6 +352,29 @@ class PitFallConfig:
     occluded_collapse_confirm_seconds: float = 1.40
     occluded_collapse_min_torso_rad: float = 0.92  # ~53 deg (safely blocks 42 deg crouch traps)
     occluded_collapse_min_hip_drop_ratio: float = 0.25
+    # Sub-Branch 3B: High-speed occluded impact behind static vehicle (no braking before vanishing)
+    occluded_impact_enabled: bool = True
+    occluded_impact_min_speed_body_per_sec: float = 1.40
+    # Tail speed / approach speed >= 0.55 indicates no braking/stopping before occlusion
+    occluded_impact_min_tail_speed_ratio: float = 0.55
+    occluded_impact_confirm_seconds: float = 1.40
+    # Vanish persistence must exceed max(confirm_seconds, min(3.5, car_span / speed_px_s * transit_margin))
+    occluded_impact_transit_margin: float = 1.40
+    # Branch 4A: Visible High-Energy Crash-to-Ground Collapse (camera-angle-invariant)
+    crash_collapse_enabled: bool = True
+    crash_collapse_min_approach_speed_h_s: float = 1.40
+    crash_collapse_approach_memory_seconds: float = 3.50
+    crash_collapse_calm_reset_seconds: float = 0.45
+    crash_collapse_max_post_speed_ratio: float = 0.45
+    crash_collapse_max_ground_speed_h_s: float = 0.65
+    crash_collapse_max_height_ratio: float = 0.58
+    crash_collapse_min_head_drop_ratio: float = 0.25
+    crash_collapse_occluded_leg_min_head_drop_ratio: float = 0.35
+    crash_collapse_min_aspect: float = 1.35
+    crash_collapse_min_torso_rad: float = 0.90
+    crash_collapse_min_leg_rad: float = 0.90
+    crash_collapse_sustain_seconds: float = 0.75
+    crash_collapse_vanish_confirm_seconds: float = 1.00
     # Border exit guard margin (fraction of frame width/height)
     border_exit_margin_ratio: float = 0.04
     # How long to keep the red target marker visible on HUD after disappearance
@@ -228,21 +384,31 @@ class PitFallConfig:
 @dataclass
 class OutdoorConfig:
     """
-    Hanoi Urban Traffic & Outdoor Environment Protection settings (`--scene outdoor`).
+    Adaptive Indoor/Outdoor & Hanoi Urban Traffic Protection settings (`--scene auto|indoor|outdoor`).
 
-    Uses Open-Vocabulary Pixel Segmentation (`YOLOE-11L-Seg` by default; pluggable with
-    `yolo11l-seg.pt`, `rtdetr-l.pt`, `yolov8l-worldv2.pt`) to separate moving vs static
-    vehicles, filter Hanoi motorcycles/scooters, filter animals/trees, and auto-detect
-    open manholes / road pits as Dynamic Hazard Zones.
+    Uses Open-Vocabulary / Instance Pixel Segmentation (`YOLOE-11L-Seg`, `yolo11l-seg.pt`,
+    or local lightweight `yolo11s-seg.pt`) to separate moving vs static vehicles, filter
+    Hanoi motorcycles/scooters, filter animals/trees, detect open manholes / road pits as
+    Dynamic Hazard Zones, and auto-upgrade pose resolution on >=1920px HD CCTV streams.
     """
 
-    scene_mode: str = "indoor"                  # "indoor" | "outdoor"
-    enable_env_model: bool = True               # Activated when scene_mode == "outdoor"
+    scene_mode: str = "auto"                    # "auto" | "indoor" | "outdoor"
+    enable_env_model: bool = True               # Active in "outdoor", or adaptive probe in "auto"
     env_model_weights: str = "yoloe-11l-seg.pt"
     env_fallback_weights: str = "yolo11l-seg.pt"
+    auto_env_light_weights: str = "yolo11s-seg.pt"
     env_detect_stride: int = 3
+    auto_env_probe_stride: int = 15             # Low-overhead probe stride in scene_mode="auto"
+    auto_outdoor_hold_seconds: float = 10.0     # Hold active outdoor stride after vehicle/hazard seen
+    target_env_active_hz: float = 5.0           # FPS-normalized active scene-guard ceiling (~5 Hz)
+    target_env_probe_hz: float = 1.5            # FPS-normalized auto:indoor probe ceiling (~1.5 Hz)
     env_imgsz: int = 640
     env_conf: float = 0.25
+    # Smart Auto-HD CCTV Pose upgrade when scene_mode="auto" & width >= 1920px (unless overridden)
+    auto_hd_pose_min_width: int = 1920
+    auto_hd_pose_weights: str = "yolo11m-pose.pt"
+    auto_hd_pose_imgsz: int = 960
+    auto_hd_pose_det_conf: float = 0.22
     min_person_height_px: float = 24.0
     roi_config_path: str | None = None
     pre_event_buffer_seconds: float = 3.5
@@ -265,14 +431,22 @@ class TelegramConfig:
 
 @dataclass
 class DisplayConfig:
-    """OpenCV real-time overlay and video recording settings."""
+    """OpenCV real-time overlay, preview scaling, file FPS decimation, and video recording settings."""
 
     show_window: bool = True
-    window_name: str = "Real-Time Fall Detection (YOLOv11-Pose + ImprovedBiLSTM v2)"
+    window_name: str = "Real-Time Fall Detection (YOLOv11-Pose + v4 Fall Classifier)"
     save_output_path: str | None = None
     draw_skeleton: bool = True
     # Optional realtime explainability overlay (Temporal Attention sparkline + Joint heatmap)
     explain_hud: bool = False
+    # Downscale ONLY cv2.imshow preview when frame width exceeds this (<=0 disables; VideoWriter/AI stay full-res)
+    max_display_width: int = 1280
+    # High-FPS local file decimation target (~30 FPS for >=50 FPS HD/4K files; <=0 disables)
+    target_file_max_fps: float = 32.0
+    # Only decimate local files whose width >= min_fps_cap_width (preserves 640x480 SD test timing)
+    min_fps_cap_width: int = 1280
+    # Set True via --no-fps-cap to process every frame of high-FPS local video files
+    disable_fps_cap: bool = False
     rtsp_reconnect_delay_seconds: float = 2.0
     rtsp_max_reconnect_attempts: int = 30
 

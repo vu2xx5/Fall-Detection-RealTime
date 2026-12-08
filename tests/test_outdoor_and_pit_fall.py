@@ -761,3 +761,1243 @@ def test_case13_outdoor_cli_flags_and_auto_upgrades(tmp_path: Path) -> None:
     assert cfg_ovr.outdoor.env_model_weights == "rtdetr-l.pt"
     assert cfg_ovr.outdoor.enable_env_model is False
     assert cfg_ovr.pit_fall.enabled is False
+
+
+# ==============================================================================
+# Case 14–19: Sub-Branch 3B — High-Speed Occluded Impact Behind Static Vehicle
+#             (1 Positive Crash Test + 5 Mandatory Adversarial Anti-FP Tests)
+# ==============================================================================
+
+HD_FRAME_SHAPE = (720, 1280)
+
+
+def _visible_bbox_from_kpts(kpts: np.ndarray, pad: float = 10.0) -> np.ndarray:
+    """Compute bbox from visible keypoints (conf >= 0.20) to mimic real YOLO-Pose leg clipping."""
+    vis = kpts[:, 2] >= 0.20
+    pts = kpts[vis] if np.any(vis) else kpts
+    x, y = pts[:, 0], pts[:, 1]
+    return np.array(
+        [x.min() - pad, y.min() - pad, x.max() + pad, y.max() + pad],
+        dtype=np.float32,
+    )
+
+
+def _make_static_parked_car(x1: float = 560.0, y1: float = 280.0, x2: float = 1060.0, y2: float = 560.0) -> dict:
+    return {
+        "category": "vehicle",
+        "label": "car",
+        "bbox_xyxy": np.array([x1, y1, x2, y2], dtype=np.float32),
+        "confidence": 0.93,
+        "mask_polygon": _rect_poly(x1, y1, x2, y2),
+    }
+
+
+def _drive_high_speed_approach(
+    tracker: MultiPersonFallTracker,
+    guard: HeavySceneGuard,
+    obstacle_det: dict,
+    *,
+    pid: int,
+    t_start: float,
+    cx_start: float = 405.0,
+    dx_per_frame: float = 14.1,
+    n_frames: int = 12,
+    body_height: float = 150.0,
+    ankle_y: float = 530.0,
+    tilt_deg: float = 5.0,
+    occlude_lower_tail: bool = True,
+) -> tuple[list, float]:
+    """Drive a constant-speed upright approach (~2.6 H/s at dx=14.1, H=150) into `obstacle_det`."""
+    events = []
+    t = t_start
+    # Seed static obstacle before rider enters so HeavySceneGuard confirms is_moving=False
+    guard.update_obstacles([obstacle_det], t - 0.20)
+    guard.update_obstacles([obstacle_det], t - 0.10)
+
+    for i in range(n_frames):
+        t += DT
+        guard.update_obstacles([obstacle_det], t)
+        cx = cx_start + i * dx_per_frame
+        kpts = make_pose(
+            tilt_deg=tilt_deg,
+            body_height=body_height,
+            cx=cx,
+            ankle_y=ankle_y,
+        )
+        if occlude_lower_tail:
+            if i >= n_frames - 4:
+                kpts[[15, 16], 2] = 0.0  # ankles occluded behind bumper (valid_lower: 4 -> 2)
+            if i >= n_frames - 2:
+                kpts[[13, 14, 15, 16], 2] = 0.0  # knees + ankles occluded (valid_lower: 2 -> 0)
+        bb = _visible_bbox_from_kpts(kpts)
+        _, evts = _step_single(
+            tracker,
+            pid=pid,
+            kpts=kpts,
+            bbox=bb,
+            t=t,
+            scene_guard=guard,
+            frame_shape=HD_FRAME_SHAPE,
+        )
+        events.extend(evts)
+    return events, t
+
+
+def test_case14_high_speed_occluded_impact_behind_static_vehicle_positive(
+    classifier: FallBiLSTMClassifier,
+) -> None:
+    """
+    Positive Sub-Branch 3B test:
+    Rider approaches a STATIC parked vehicle at ~2.6 H/s with no deceleration, lower limbs
+    progressively get occluded (valid_lower_count 4 -> 0), vanishes behind the parked car,
+    and stays vanished past max(1.4s, transit * 1.4) -> asserts 1 OCCLUDED_FALL + VanishedAlertMarker.
+    """
+    guard = HeavySceneGuard(load_model=False)
+    # 560px-wide car at ~423 px/s -> transit ≈ 1.32s -> transit * 1.4 ≈ 1.85s (> 1.40s floor)
+    parked_car = _make_static_parked_car(x1=550.0, y1=280.0, x2=1110.0, y2=560.0)
+
+    cfg = SystemConfig()
+    tracker = MultiPersonFallTracker(
+        StubBiLSTMClassifier(classifier, prob_fn=0.10),
+        cfg.pose,
+        cfg.bilstm,
+        cfg.anti_adl,
+        pit_fall_cfg=cfg.pit_fall,
+    )
+    events, t = _drive_high_speed_approach(
+        tracker,
+        guard,
+        parked_car,
+        pid=101,
+        t_start=100.0,
+        cx_start=405.0,
+        dx_per_frame=14.1,  # 423 px/s / ~162.5px ref_h ≈ 2.60 H/s
+        n_frames=12,
+        body_height=150.0,
+        ankle_y=530.0,
+        occlude_lower_tail=True,
+    )
+    assert len(events) == 0
+    assert all(not obs.is_moving for obs in guard.obstacles.values())
+
+    # Vanished for 1.45s (44 frames): past 1.40s floor, but STILL < transit * 1.4 (~1.85s) -> must wait!
+    early_evts, t = _step_empty(
+        tracker,
+        n_frames=44,
+        t_start=t,
+        scene_guard=guard,
+        frame_shape=HD_FRAME_SHAPE,
+        on_frame=lambda _i, cur_t: guard.update_obstacles([parked_car], cur_t),
+    )
+    assert len(early_evts) == 0, (
+        f"Should wait past transit*1.4 (~1.85s) before confirming, got {early_evts}"
+    )
+
+    # Stay vanished past max(1.4s, transit * 1.4) -> 22 more frames (~2.20s total) -> MUST fire!
+    late_evts, _ = _step_empty(
+        tracker,
+        n_frames=22,
+        t_start=t,
+        scene_guard=guard,
+        frame_shape=HD_FRAME_SHAPE,
+        on_frame=lambda _i, cur_t: guard.update_obstacles([parked_car], cur_t),
+    )
+    assert len(late_evts) == 1
+    ev = late_evts[0]
+    assert ev.event_type == "OCCLUDED_FALL"
+    assert ev.person_id == 101
+    assert ev.vanish_point_xy is not None
+    assert "parked car" in ev.reason.lower()
+    assert ev.confidence >= 0.78
+
+    assert len(tracker.active_vanished_markers) == 1
+    marker = tracker.active_vanished_markers[0]
+    assert marker.event_type == "OCCLUDED_FALL"
+    assert marker.person_id == 101
+
+
+def test_case15_anti_fp_fast_rider_passing_behind_parked_car_reemerges_zero_fp(
+    classifier: FallBiLSTMClassifier,
+) -> None:
+    """
+    Mandatory Anti-FP #1:
+    Fast scooter/person rides PAST behind a static parked car at 2.6 H/s, gets occluded,
+    and re-emerges upright on the far side after 0.7s (under a new ByteTrack ID) -> 0 alerts!
+    """
+    guard = HeavySceneGuard(load_model=False)
+    parked_car = _make_static_parked_car(x1=550.0, y1=280.0, x2=890.0, y2=560.0)
+
+    cfg = SystemConfig()
+    tracker = MultiPersonFallTracker(
+        StubBiLSTMClassifier(classifier, prob_fn=0.10),
+        cfg.pose,
+        cfg.bilstm,
+        cfg.anti_adl,
+        pit_fall_cfg=cfg.pit_fall,
+    )
+    events, t = _drive_high_speed_approach(
+        tracker,
+        guard,
+        parked_car,
+        pid=201,
+        t_start=110.0,
+        cx_start=405.0,
+        dx_per_frame=14.1,  # 2.6 H/s
+        n_frames=12,
+        body_height=150.0,
+        ankle_y=530.0,
+        occlude_lower_tail=True,
+    )
+
+    # Hidden behind parked car for 0.70s (21 frames)
+    ev_hide, t = _step_empty(
+        tracker,
+        n_frames=21,
+        t_start=t,
+        scene_guard=guard,
+        frame_shape=HD_FRAME_SHAPE,
+        on_frame=lambda _i, cur_t: guard.update_obstacles([parked_car], cur_t),
+    )
+    events.extend(ev_hide)
+
+    # Re-emerges upright on the far side (cx=920 -> 1088, new ID=202) and rides away!
+    for i in range(12):
+        t += DT
+        guard.update_obstacles([parked_car], t)
+        kpts_far = make_pose(
+            tilt_deg=8.0,
+            knee_bend=0.30,
+            body_height=150.0,
+            cx=920.0 + i * 14.0,
+            ankle_y=530.0,
+        )
+        _, ev_re = _step_single(
+            tracker,
+            pid=202,
+            kpts=kpts_far,
+            t=t,
+            scene_guard=guard,
+            frame_shape=HD_FRAME_SHAPE,
+        )
+        events.extend(ev_re)
+
+    # Even after far-side rider leaves frame and original track is vanished > 3.0s -> STILL 0 alerts!
+    ev_after, _ = _step_empty(
+        tracker,
+        n_frames=90,
+        t_start=t,
+        scene_guard=guard,
+        frame_shape=HD_FRAME_SHAPE,
+        on_frame=lambda _i, cur_t: guard.update_obstacles([parked_car], cur_t),
+    )
+    events.extend(ev_after)
+    assert len(events) == 0, f"Expected 0 alerts on far-side pass-behind re-emergence, got {events}"
+    assert len(tracker.active_vanished_markers) == 0
+
+
+def test_case16_anti_fp_slow_walking_driver_boarding_parked_car_zero_fp(
+    classifier: FallBiLSTMClassifier,
+) -> None:
+    """
+    Mandatory Anti-FP #2:
+    Slow walking driver (0.6 H/s) walks into upper cabin of static parked car (legs occluded
+    by door) and vanishes for 3.0s -> 0 alerts!
+    """
+    guard = HeavySceneGuard(load_model=False)
+    parked_car = _make_static_parked_car(x1=550.0, y1=280.0, x2=950.0, y2=560.0)
+
+    cfg = SystemConfig()
+    tracker = MultiPersonFallTracker(
+        StubBiLSTMClassifier(classifier, prob_fn=0.80),
+        cfg.pose,
+        cfg.bilstm,
+        cfg.anti_adl,
+        pit_fall_cfg=cfg.pit_fall,
+    )
+    # 0.6 H/s at H=150 (bbox h ≈ 162.5px) -> ~97.5 px/s -> 3.25 px/frame
+    events, t = _drive_high_speed_approach(
+        tracker,
+        guard,
+        parked_car,
+        pid=203,
+        t_start=120.0,
+        cx_start=515.0,
+        dx_per_frame=3.25,
+        n_frames=18,
+        body_height=150.0,
+        ankle_y=520.0,  # head_y ≈ 377 <= vy1 + 0.60 * vh (448) -> upper cabin!
+        tilt_deg=10.0,
+        occlude_lower_tail=True,
+    )
+
+    ev_vanish, _ = _step_empty(
+        tracker,
+        n_frames=90,  # 3.0s
+        t_start=t,
+        scene_guard=guard,
+        frame_shape=HD_FRAME_SHAPE,
+        on_frame=lambda _i, cur_t: guard.update_obstacles([parked_car], cur_t),
+    )
+    events.extend(ev_vanish)
+    assert len(events) == 0, f"Expected 0 alerts for slow boarding driver (0.6 H/s), got {events}"
+
+
+def test_case17_anti_fp_controlled_braking_and_parking_behind_car_zero_fp(
+    classifier: FallBiLSTMClassifier,
+) -> None:
+    """
+    Mandatory Anti-FP #3:
+    Scooter approaches at 2.4 H/s then brakes/decelerates smoothly down to 0.3 H/s before
+    vanishing behind the parked car (average approach_speed remains >= 1.4 H/s so this
+    specifically validates the tail-speed braking ratio gate) -> 0 alerts!
+    """
+    guard = HeavySceneGuard(load_model=False)
+    parked_car = _make_static_parked_car(x1=550.0, y1=280.0, x2=950.0, y2=560.0)
+    guard.update_obstacles([parked_car], 129.8)
+    guard.update_obstacles([parked_car], 129.9)
+
+    cfg = SystemConfig()
+    tracker = MultiPersonFallTracker(
+        StubBiLSTMClassifier(classifier, prob_fn=0.10),
+        cfg.pose,
+        cfg.bilstm,
+        cfg.anti_adl,
+        pit_fall_cfg=cfg.pit_fall,
+    )
+    t = 130.0
+    events = []
+    # Step sizes in px/frame: 2.4 H/s (~13 px/f) -> decelerates smoothly to 0.3 H/s (~1.6 px/f)
+    step_dxs = [13.2, 13.2, 13.2, 13.2, 13.2, 13.0, 9.0, 5.0, 2.5, 1.6, 1.6, 1.6]
+    cx = 460.0
+    for i, dx in enumerate(step_dxs):
+        t += DT
+        guard.update_obstacles([parked_car], t)
+        cx += dx
+        kpts = make_pose(tilt_deg=6.0, body_height=150.0, cx=cx, ankle_y=530.0)
+        if i >= len(step_dxs) - 4:
+            kpts[[15, 16], 2] = 0.0
+        if i >= len(step_dxs) - 2:
+            kpts[[13, 14, 15, 16], 2] = 0.0
+        bb = _visible_bbox_from_kpts(kpts)
+        _, evts = _step_single(
+            tracker,
+            pid=204,
+            kpts=kpts,
+            bbox=bb,
+            t=t,
+            scene_guard=guard,
+            frame_shape=HD_FRAME_SHAPE,
+        )
+        events.extend(evts)
+
+    ev_vanish, _ = _step_empty(
+        tracker,
+        n_frames=90,  # 3.0s
+        t_start=t,
+        scene_guard=guard,
+        frame_shape=HD_FRAME_SHAPE,
+        on_frame=lambda _i, cur_t: guard.update_obstacles([parked_car], cur_t),
+    )
+    events.extend(ev_vanish)
+    assert len(events) == 0, f"Expected 0 alerts on controlled braking/parking, got {events}"
+
+
+def test_case18_anti_fp_moving_vehicle_occlusion_of_fast_rider_zero_fp(
+    classifier: FallBiLSTMClassifier,
+) -> None:
+    """
+    Mandatory Anti-FP #4:
+    A MOVING bus/car passes in front of a fast-moving rider (2.6 H/s) who gets occluded
+    and vanishes for 3.0s -> 0 alerts!
+    """
+    guard = HeavySceneGuard(load_model=False)
+    cfg = SystemConfig()
+    tracker = MultiPersonFallTracker(
+        StubBiLSTMClassifier(classifier, prob_fn=0.10),
+        cfg.pose,
+        cfg.bilstm,
+        cfg.anti_adl,
+        pit_fall_cfg=cfg.pit_fall,
+    )
+    t = 140.0
+    # Establish MOVING bus sweeping right -> left across x=550 at -480 px/s
+    for k in range(5):
+        t += 0.08
+        bx = 820.0 - k * 38.4
+        guard.update_obstacles(
+            [
+                {
+                    "category": "vehicle",
+                    "label": "bus",
+                    "bbox_xyxy": np.array([bx, 220.0, bx + 340.0, 560.0], dtype=np.float32),
+                    "confidence": 0.94,
+                    "mask_polygon": _rect_poly(bx, 220.0, bx + 340.0, 560.0),
+                }
+            ],
+            t,
+        )
+    assert any(obs.is_moving for obs in guard.obstacles.values())
+
+    events = []
+    bx_base = 630.0
+    for i in range(12):
+        t += DT
+        bx = bx_base - i * 16.0
+        guard.update_obstacles(
+            [
+                {
+                    "category": "vehicle",
+                    "label": "bus",
+                    "bbox_xyxy": np.array([bx, 220.0, bx + 340.0, 560.0], dtype=np.float32),
+                    "confidence": 0.94,
+                    "mask_polygon": _rect_poly(bx, 220.0, bx + 340.0, 560.0),
+                }
+            ],
+            t,
+        )
+        cx = 405.0 + i * 14.1  # 2.6 H/s toward moving bus
+        kpts = make_pose(tilt_deg=5.0, body_height=150.0, cx=cx, ankle_y=530.0)
+        if i >= 8:
+            kpts[[15, 16], 2] = 0.0
+        if i >= 10:
+            kpts[[13, 14, 15, 16], 2] = 0.0
+        bb = _visible_bbox_from_kpts(kpts)
+        _, evts = _step_single(
+            tracker,
+            pid=205,
+            kpts=kpts,
+            bbox=bb,
+            t=t,
+            scene_guard=guard,
+            frame_shape=HD_FRAME_SHAPE,
+        )
+        events.extend(evts)
+
+    def _keep_bus_moving(idx: int, cur_t: float) -> None:
+        bx_m = bx_base - (12 + idx) * 16.0
+        if bx_m + 340.0 > 0.0:
+            guard.update_obstacles(
+                [
+                    {
+                        "category": "vehicle",
+                        "label": "bus",
+                        "bbox_xyxy": np.array([bx_m, 220.0, bx_m + 340.0, 560.0], dtype=np.float32),
+                        "confidence": 0.94,
+                        "mask_polygon": _rect_poly(bx_m, 220.0, bx_m + 340.0, 560.0),
+                    }
+                ],
+                cur_t,
+            )
+
+    ev_vanish, _ = _step_empty(
+        tracker,
+        n_frames=90,  # 3.0s
+        t_start=t,
+        scene_guard=guard,
+        frame_shape=HD_FRAME_SHAPE,
+        on_frame=_keep_bus_moving,
+    )
+    events.extend(ev_vanish)
+    assert len(events) == 0, f"Expected 0 alerts on moving vehicle occlusion, got {events}"
+
+
+def test_case19_anti_fp_indoor_fast_run_behind_static_furniture_zero_fp(
+    classifier: FallBiLSTMClassifier,
+) -> None:
+    """
+    Mandatory Anti-FP #5:
+    Fast person runs at 2.6 H/s upright (without collapsing) behind an indoor `static_furniture`
+    sofa/table, loses lower limbs behind the sofa, and vanishes for 3.0s -> 0 alerts!
+    """
+    guard = HeavySceneGuard(load_model=False)
+    indoor_sofa = {
+        "category": "static_furniture",
+        "label": "sofa",
+        "bbox_xyxy": np.array([550.0, 320.0, 950.0, 560.0], dtype=np.float32),
+        "confidence": 0.91,
+        "mask_polygon": _rect_poly(550.0, 320.0, 950.0, 560.0),
+    }
+
+    cfg = SystemConfig()
+    tracker = MultiPersonFallTracker(
+        StubBiLSTMClassifier(classifier, prob_fn=0.92),
+        cfg.pose,
+        cfg.bilstm,
+        cfg.anti_adl,
+        pit_fall_cfg=cfg.pit_fall,
+    )
+    events, t = _drive_high_speed_approach(
+        tracker,
+        guard,
+        indoor_sofa,
+        pid=206,
+        t_start=150.0,
+        cx_start=405.0,
+        dx_per_frame=14.1,  # 2.6 H/s
+        n_frames=12,
+        body_height=150.0,
+        ankle_y=530.0,
+        tilt_deg=5.0,  # upright, NOT collapsing
+        occlude_lower_tail=True,
+    )
+
+    ev_vanish, _ = _step_empty(
+        tracker,
+        n_frames=90,  # 3.0s
+        t_start=t,
+        scene_guard=guard,
+        frame_shape=HD_FRAME_SHAPE,
+        on_frame=lambda _i, cur_t: guard.update_obstacles([indoor_sofa], cur_t),
+    )
+    events.extend(ev_vanish)
+    assert len(events) == 0, f"Expected 0 alerts for fast upright run behind indoor sofa, got {events}"
+
+
+# ==============================================================================
+# Case 20–27: Branch 4A — Multi-Angle High-Energy Crash-to-Ground Collapse
+#             (2 Positive Crash Tests + Rider History + 6 Mandatory Anti-FP Tests)
+# ==============================================================================
+
+
+def _make_scooter_det(mx: float, my1: float = 410.0, mw: float = 160.0, mh: float = 140.0) -> dict:
+    return {
+        "category": "two_wheeler",
+        "label": "motorcycle",
+        "bbox_xyxy": np.array([mx, my1, mx + mw, my1 + mh], dtype=np.float32),
+        "confidence": 0.91,
+    }
+
+
+def _make_ground_collapse_pose(
+    *,
+    cx: float,
+    ankle_y: float = 535.0,
+    body_height: float = 180.0,
+    torso_deg: float = 65.0,
+    leg_deg: float = 72.0,
+    axial_scale_y: float = 0.95,
+) -> np.ndarray:
+    """
+    Build a realistic ground-collapsed crash pose (~0.40H height, ~65 deg torso, ~72 deg legs,
+    aspect ~1.9-2.2, head clearly dropped to asphalt level).
+    """
+    return make_pose(
+        tilt_deg=leg_deg,
+        waist_bend_deg=torso_deg - leg_deg,
+        knee_bend=0.18,
+        body_height=body_height,
+        axial_scale_y=axial_scale_y,
+        cx=cx,
+        ankle_y=ankle_y,
+    )
+
+
+def _drive_moving_scooter_rider(
+    tracker: MultiPersonFallTracker,
+    guard: HeavySceneGuard,
+    *,
+    pid: int,
+    t_start: float,
+    cx_start: float = 220.0,
+    dx_per_frame: float = 18.0,  # ~540 px/s -> ~3.0 H/s at H=180
+    n_frames: int = 18,
+    body_height: float = 180.0,
+    ankle_y: float = 535.0,
+    tilt_deg: float = 14.0,
+    knee_bend: float = 0.55,
+) -> tuple[list, list, float, float]:
+    """Seed a moving two-wheeler in HeavySceneGuard and ride upright across the road."""
+    t = t_start
+    # Seed moving two-wheeler history so guard.is_moving == True from frame 0
+    for k in range(4):
+        t += 0.08
+        mx_seed = (cx_start - 180.0) + k * 42.0
+        guard.update_obstacles([_make_scooter_det(mx_seed)], t)
+    assert any(obs.category == "two_wheeler" and obs.is_moving for obs in guard.obstacles.values())
+
+    events = []
+    renders_all = []
+    cx = cx_start
+    for i in range(n_frames):
+        t += DT
+        cx = cx_start + i * dx_per_frame
+        guard.update_obstacles([_make_scooter_det(cx - 80.0)], t)
+        kpts = make_pose(
+            tilt_deg=tilt_deg,
+            knee_bend=knee_bend,
+            body_height=body_height,
+            cx=cx,
+            ankle_y=ankle_y,
+        )
+        renders, evts = _step_single(
+            tracker,
+            pid=pid,
+            kpts=kpts,
+            t=t,
+            scene_guard=guard,
+            frame_shape=HD_FRAME_SHAPE,
+        )
+        renders_all.append(renders[0])
+        events.extend(evts)
+    return renders_all, events, t, cx
+
+
+def test_case20_branch4a_scooter_crash_dropout_and_sustained_ground_collapse_positive(
+    classifier: FallBiLSTMClassifier,
+) -> None:
+    """
+    Positive Branch 4A test (direct-view scooter crash like test2.mp4):
+      1. Rider cruises at ~3.0 H/s with HeavySceneGuard reporting moving `two_wheeler`.
+         Verify Rider guard keeps NORMAL ("Rider") while PRESERVING `track.samples`,
+         `ref_standing_h_px`, and high-speed approach kinematics intact!
+      2. Verify `is_active_two_wheeler_rider()` releases immediately on torso >= 0.72 rad
+         or height_ratio <= 0.72.
+      3. Abrupt crash arrest + 0.35s YOLO blur dropout + ground collapse (`h~0.40H`,
+         `torso~65 deg`, `leg~72 deg`, `asp~1.95`) sustained >= 0.75s (even with low
+         BiLSTM prob=0.01 mimicking v4 domain gap!) -> asserts EXACT 1 `FALL` confirmed!
+    """
+    guard = HeavySceneGuard(load_model=False)
+    cfg = SystemConfig()
+    tracker = MultiPersonFallTracker(
+        StubBiLSTMClassifier(classifier, prob_fn=0.01),  # Forces Branch 4A (BiLSTM misses!)
+        cfg.pose,
+        cfg.bilstm,
+        cfg.anti_adl,
+        pit_fall_cfg=cfg.pit_fall,
+    )
+
+    renders, ride_evts, t, end_cx = _drive_moving_scooter_rider(
+        tracker,
+        guard,
+        pid=301,
+        t_start=200.0,
+        cx_start=220.0,
+        dx_per_frame=18.0,
+        n_frames=18,
+        tilt_deg=10.0,
+        knee_bend=0.30,
+    )
+    assert len(ride_evts) == 0
+    assert all(r.status == PersonStatus.NORMAL and r.detail_note == "Rider" for r in renders)
+
+    # Non-destructive Rider guard check: track history & reference height MUST be preserved!
+    track = tracker.tracks[301]
+    assert len(track.samples) >= 5, f"Rider guard wiped track.samples ({len(track.samples)})"
+    assert track.ref_standing_h_px is not None and track.ref_standing_h_px >= 100.0
+    assert track.pre_crash_ref_h_px is not None and track.pre_crash_ref_h_px >= 100.0
+    assert track.peak_approach_speed_h_s >= 1.40
+
+    # HeavySceneGuard.is_active_two_wheeler_rider immediate release gates
+    rider_bb = track.last_bbox_xyxy
+    assert rider_bb is not None
+    assert guard.is_active_two_wheeler_rider(rider_bb, torso_angle_rad=0.25, is_horizontal=False, height_ratio=1.0) is True
+    assert guard.is_active_two_wheeler_rider(rider_bb, torso_angle_rad=0.72, is_horizontal=False, height_ratio=1.0) is False
+    assert guard.is_active_two_wheeler_rider(rider_bb, torso_angle_rad=0.20, is_horizontal=False, height_ratio=0.72) is False
+    assert guard.is_active_two_wheeler_rider(rider_bb, torso_angle_rad=0.20, is_horizontal=True, height_ratio=1.0) is False
+
+    # Abrupt crash arrest + slight rebound before motion-blur dropout
+    crash_events = []
+    for k in range(3):
+        t += DT
+        # Stopped/tipped bike -> not moving
+        guard.update_obstacles([_make_scooter_det(end_cx - 75.0)], t)
+        kpts_imp = make_pose(
+            tilt_deg=44.0 + k * 8.0,
+            knee_bend=0.35,
+            body_height=180.0,
+            cx=end_cx - k * 4.0,  # slight rebound
+            ankle_y=535.0,
+        )
+        _, evts = _step_single(
+            tracker, pid=301, kpts=kpts_imp, t=t, scene_guard=guard, frame_shape=HD_FRAME_SHAPE
+        )
+        crash_events.extend(evts)
+
+    # 0.35s YOLO motion-blur dropout (11 frames)
+    drop_evts, t = _step_empty(
+        tracker,
+        n_frames=11,
+        t_start=t,
+        scene_guard=guard,
+        frame_shape=HD_FRAME_SHAPE,
+    )
+    crash_events.extend(drop_evts)
+    assert len(crash_events) == 0
+
+    # Victim reappears collapsed on asphalt (h~0.40H, torso~65 deg, leg~72 deg, asp~1.95)
+    # and stays collapsed >= 0.75s (30 frames = 1.0s) under a switched ByteTrack ID (302)!
+    saw_verifying = False
+    for i in range(30):
+        t += DT
+        kpts_down = _make_ground_collapse_pose(
+            cx=end_cx - 8.0,
+            ankle_y=535.0,
+            body_height=180.0,
+            torso_deg=65.0,
+            leg_deg=72.0,
+            axial_scale_y=0.95,
+        )
+        r_down, evts = _step_single(
+            tracker,
+            pid=302,  # switched ID after blur dropout -> relinked!
+            kpts=kpts_down,
+            t=t,
+            scene_guard=guard,
+            frame_shape=HD_FRAME_SHAPE,
+        )
+        if r_down and r_down[0].status == PersonStatus.VERIFYING:
+            saw_verifying = True
+        crash_events.extend(evts)
+
+    assert saw_verifying is True
+    assert len(crash_events) == 1, f"Expected exact 1 FALL from Branch 4A, got {crash_events}"
+    ev = crash_events[0]
+    assert ev.event_type == "FALL"
+    assert ev.person_id == 301  # canonical ID preserved across relink!
+    assert ev.confidence >= 0.78
+    assert "crash collapse" in ev.reason.lower()
+
+
+def test_case21_branch4a_scooter_crash_then_vanish_on_spot_positive(
+    classifier: FallBiLSTMClassifier,
+) -> None:
+    """
+    Positive Branch 4A (vanished on-spot):
+    High-speed scooter crash -> brief ground collapse (latches `crash_collapse_onset_mono`)
+    -> victim vanishes on-spot under fallen scooter for >= 1.0s with no upright reappearance
+    -> asserts EXACT 1 `FALL` confirmed + `VanishedAlertMarker`!
+    """
+    guard = HeavySceneGuard(load_model=False)
+    cfg = SystemConfig()
+    tracker = MultiPersonFallTracker(
+        StubBiLSTMClassifier(classifier, prob_fn=0.01),
+        cfg.pose,
+        cfg.bilstm,
+        cfg.anti_adl,
+        pit_fall_cfg=cfg.pit_fall,
+    )
+
+    _, ride_evts, t, end_cx = _drive_moving_scooter_rider(
+        tracker,
+        guard,
+        pid=310,
+        t_start=230.0,
+        cx_start=200.0,
+        dx_per_frame=18.0,
+        n_frames=18,
+    )
+    assert len(ride_evts) == 0
+
+    # Brief 0.20s (6 frames) ground collapse right after impact (latches onset < 0.75s sustain)
+    events = []
+    for _ in range(6):
+        t += DT
+        kpts_down = _make_ground_collapse_pose(
+            cx=end_cx,
+            ankle_y=535.0,
+            body_height=180.0,
+            torso_deg=65.0,
+            leg_deg=72.0,
+        )
+        _, evts = _step_single(
+            tracker, pid=310, kpts=kpts_down, t=t, scene_guard=guard, frame_shape=HD_FRAME_SHAPE
+        )
+        events.extend(evts)
+    assert len(events) == 0
+    assert tracker.tracks[310].crash_collapse_onset_mono is not None
+
+    # Victim vanishes on-spot under fallen bike for 1.3s (39 frames >= 1.0s confirm)
+    vanish_evts, _ = _step_empty(
+        tracker,
+        n_frames=39,
+        t_start=t,
+        scene_guard=guard,
+        frame_shape=HD_FRAME_SHAPE,
+    )
+    events.extend(vanish_evts)
+    assert len(events) == 1, f"Expected exact 1 vanished Branch 4A FALL, got {events}"
+    assert events[0].event_type == "FALL"
+    assert events[0].person_id == 310
+    assert "vanished on-spot" in events[0].reason.lower()
+    assert len(tracker.active_vanished_markers) == 1
+    assert tracker.active_vanished_markers[0].event_type == "FALL"
+
+
+def test_case22_anti_fp_park_scooter_pause_then_crouch_behind_wheel_occluded_legs_zero_fp(
+    classifier: FallBiLSTMClassifier,
+) -> None:
+    """
+    Mandatory Real-World Anti-FP #1:
+    Part A: Rider rides scooter fast, parks cleanly, pauses upright for 0.6s (>= 0.45s
+            Calm Upright Reset Lock!), then crouches behind front wheel (wheel occludes
+            legs -> `leg_ok=False`!) to inspect a flat tire -> 0 alerts!
+    Part B: Even WITHOUT a 0.6s pause, rapid stop + bottom-up wheel occlusion clipping
+            bbox bottom upward (legs occluded, head stays relatively high) -> 0 alerts!
+    """
+    guard = HeavySceneGuard(load_model=False)
+    cfg = SystemConfig()
+    tracker = MultiPersonFallTracker(
+        StubBiLSTMClassifier(classifier, prob_fn=0.05),
+        cfg.pose,
+        cfg.bilstm,
+        cfg.anti_adl,
+        pit_fall_cfg=cfg.pit_fall,
+    )
+
+    # Part A: Fast ride -> park & pause upright 0.60s (18 frames) -> crouch behind wheel (leg_ok=False)
+    _, ev_ride, t, end_cx = _drive_moving_scooter_rider(
+        tracker,
+        guard,
+        pid=320,
+        t_start=260.0,
+        cx_start=200.0,
+        dx_per_frame=17.0,
+        n_frames=16,
+    )
+    events = list(ev_ride)
+
+    # Park & pause upright stationary for 0.60s (18 frames)
+    for _ in range(18):
+        t += DT
+        kpts_stand = make_pose(tilt_deg=4.0, body_height=180.0, cx=end_cx, ankle_y=535.0)
+        _, evts = _step_single(
+            tracker, pid=320, kpts=kpts_stand, t=t, scene_guard=guard, frame_shape=HD_FRAME_SHAPE
+        )
+        events.extend(evts)
+    # Calm upright lock MUST have wiped high-speed approach memory!
+    assert tracker.tracks[320].peak_approach_speed_h_s == 0.0
+
+    # Crouch deeply behind front wheel to check flat tire (front wheel occludes legs -> leg_ok=False!)
+    for _ in range(45):
+        t += DT
+        kpts_crouch = _make_ground_collapse_pose(
+            cx=end_cx, ankle_y=535.0, body_height=180.0, torso_deg=65.0, leg_deg=72.0
+        )
+        kpts_crouch[[13, 14, 15, 16], 2] = 0.0  # wheel occludes knees + ankles -> leg_ok=False
+        bb = _visible_bbox_from_kpts(kpts_crouch)
+        _, evts = _step_single(
+            tracker, pid=320, kpts=kpts_crouch, bbox=bb, t=t, scene_guard=guard, frame_shape=HD_FRAME_SHAPE
+        )
+        events.extend(evts)
+    assert len(events) == 0, f"Part A (park + 0.6s pause + wheel crouch) triggered FP: {events}"
+
+    # Part B: No calm pause — rider dismounts & leans behind high hood/wheel where lower body
+    # is clipped off (bot_y clipped upward by > 0.25H, head stays high) -> Gate 5 blocks!
+    _, ev_ride2, t, end_cx2 = _drive_moving_scooter_rider(
+        tracker,
+        guard,
+        pid=321,
+        t_start=t + 2.0,
+        cx_start=200.0,
+        dx_per_frame=17.0,
+        n_frames=16,
+    )
+    events.extend(ev_ride2)
+    for _ in range(45):
+        t += DT
+        # Bending over handlebars/wheel: upper body tilted ~55 deg, legs occluded behind wheel
+        kpts_lean = make_pose(
+            tilt_deg=0.0, waist_bend_deg=55.0, knee_bend=0.25, body_height=180.0, cx=end_cx2, ankle_y=535.0
+        )
+        kpts_lean[[13, 14, 15, 16], 2] = 0.0  # legs hidden behind wheel/front fairing
+        bb_clip = _visible_bbox_from_kpts(kpts_lean)
+        _, evts = _step_single(
+            tracker, pid=321, kpts=kpts_lean, bbox=bb_clip, t=t, scene_guard=guard, frame_shape=HD_FRAME_SHAPE
+        )
+        events.extend(evts)
+    assert len(events) == 0, f"Part B (wheel-occluded lean without pause) triggered FP: {events}"
+
+
+def test_case23_anti_fp_bystander_jogs_to_help_and_bends_down_zero_fp(
+    classifier: FallBiLSTMClassifier,
+) -> None:
+    """
+    Mandatory Real-World Anti-FP #2 (models real bystanders in test2.mp4 f=636..955):
+    Bystander jogs over at 1.8 H/s to help a fallen person and bends down over them
+    (torso=60 deg, legs standing or kneeling) for 1.5s -> 0 alerts!
+    """
+    cfg = SystemConfig()
+    tracker = MultiPersonFallTracker(
+        StubBiLSTMClassifier(classifier, prob_fn=0.90),  # even with hostile BiLSTM!
+        cfg.pose,
+        cfg.bilstm,
+        cfg.anti_adl,
+        pit_fall_cfg=cfg.pit_fall,
+    )
+    t = 300.0
+    events = []
+    body_h = 180.0
+    # 1.8 H/s at H=180 -> 324 px/s -> 10.8 px/frame for 18 frames (0.60s)
+    cx = 220.0
+    for i in range(18):
+        t += DT
+        cx = 220.0 + i * 10.8
+        kpts = make_pose(tilt_deg=8.0, knee_bend=0.15, body_height=body_h, cx=cx, ankle_y=540.0)
+        _, evts = _step_single(tracker, pid=330, kpts=kpts, t=t, frame_shape=HD_FRAME_SHAPE)
+        events.extend(evts)
+
+    # Stops beside victim and bends torso to 60 deg over them (standing legs -> then kneeling)
+    for i in range(45):
+        t += DT
+        kb = 0.20 if i < 22 else 0.70  # standing bend then deep kneeling bend
+        kpts_help = make_pose(
+            tilt_deg=0.0,
+            waist_bend_deg=60.0,
+            knee_bend=kb,
+            arm_reach_down=0.85,
+            body_height=body_h,
+            cx=cx,
+            ankle_y=540.0,
+        )
+        _, evts = _step_single(tracker, pid=330, kpts=kpts_help, t=t, frame_shape=HD_FRAME_SHAPE)
+        events.extend(evts)
+    assert len(events) == 0, f"Bystander jogging & bending to help triggered FP: {events}"
+
+
+def test_case24_anti_fp_fast_scooter_cruising_with_lean_jitter_zero_fp(
+    classifier: FallBiLSTMClassifier,
+) -> None:
+    """
+    Mandatory Real-World Anti-FP #3:
+    Fast scooter cruising normally across screen (~2.8 H/s) with 25-35 deg lean/jitter
+    for 2.5s -> 0 alerts!
+    """
+    guard = HeavySceneGuard(load_model=False)
+    cfg = SystemConfig()
+    tracker = MultiPersonFallTracker(
+        StubBiLSTMClassifier(classifier, prob_fn=0.92),
+        cfg.pose,
+        cfg.bilstm,
+        cfg.anti_adl,
+        pit_fall_cfg=cfg.pit_fall,
+    )
+    t = 340.0
+    for k in range(4):
+        t += 0.08
+        guard.update_obstacles([_make_scooter_det(60.0 + k * 40.0)], t)
+
+    events = []
+    for i in range(75):
+        t += DT
+        cx = 220.0 + i * 16.5  # ~2.8 H/s cruising across screen
+        guard.update_obstacles([_make_scooter_det(cx - 80.0)], t)
+        lean = 30.0 + 5.0 * float(np.sin(i * 0.45))  # 25..35 deg cornering lean / jitter
+        kpts = make_pose(
+            tilt_deg=lean,
+            knee_bend=0.55,
+            body_height=180.0,
+            cx=cx,
+            ankle_y=535.0,
+        )
+        _, evts = _step_single(
+            tracker, pid=340, kpts=kpts, t=t, scene_guard=guard, frame_shape=HD_FRAME_SHAPE
+        )
+        events.extend(evts)
+    assert len(events) == 0, f"Fast cruising scooter with 25-35 deg lean triggered FP: {events}"
+
+
+def test_case25_anti_fp_sprint_abrupt_stop_hands_on_knees_zero_fp(
+    classifier: FallBiLSTMClassifier,
+) -> None:
+    """
+    Mandatory Real-World Anti-FP #4:
+    Runner sprints at 2.0 H/s and stops abruptly with hands on knees (torso=58 deg,
+    leg=20 deg) catching breath for 1.5s -> 0 alerts!
+    """
+    cfg = SystemConfig()
+    tracker = MultiPersonFallTracker(
+        StubBiLSTMClassifier(classifier, prob_fn=0.92),
+        cfg.pose,
+        cfg.bilstm,
+        cfg.anti_adl,
+        pit_fall_cfg=cfg.pit_fall,
+    )
+    t = 380.0
+    events = []
+    body_h = 180.0
+    cx = 180.0
+    # Sprint at 2.0 H/s (~360 px/s = 12 px/frame) for 0.6s
+    for i in range(18):
+        t += DT
+        cx = 180.0 + i * 12.0
+        kpts = make_pose(tilt_deg=10.0, knee_bend=0.15, body_height=body_h, cx=cx, ankle_y=540.0)
+        _, evts = _step_single(tracker, pid=350, kpts=kpts, t=t, frame_shape=HD_FRAME_SHAPE)
+        events.extend(evts)
+    assert tracker.tracks[350].peak_approach_speed_h_s >= 1.40
+
+    # Abrupt stop with hands on knees: leg ~20 deg, torso ~58 deg (waist_bend=38 deg)
+    for _ in range(45):
+        t += DT
+        kpts_hok = make_pose(
+            tilt_deg=20.0,
+            waist_bend_deg=38.0,
+            knee_bend=0.35,
+            arm_reach_down=0.65,
+            body_height=body_h,
+            cx=cx,
+            ankle_y=540.0,
+        )
+        _, evts = _step_single(tracker, pid=350, kpts=kpts_hok, t=t, frame_shape=HD_FRAME_SHAPE)
+        events.extend(evts)
+    assert len(events) == 0, f"Sprint + abrupt hands-on-knees stop triggered FP: {events}"
+
+
+def test_case26_anti_fp_fast_runner_trip_and_quick_recovery_zero_fp(
+    classifier: FallBiLSTMClassifier,
+) -> None:
+    """
+    Mandatory Real-World Anti-FP #5:
+    Fast runner (2.2 H/s) trips/dives onto ground for 0.40s (< 0.75s sustain threshold)
+    and bounces right back upright -> 0 alerts and pending onset resets cleanly!
+    """
+    cfg = SystemConfig()
+    tracker = MultiPersonFallTracker(
+        StubBiLSTMClassifier(classifier, prob_fn=0.05),
+        cfg.pose,
+        cfg.bilstm,
+        cfg.anti_adl,
+        pit_fall_cfg=cfg.pit_fall,
+    )
+    t = 420.0
+    events = []
+    body_h = 180.0
+    cx = 180.0
+    # Sprint at ~2.2 H/s (~13.2 px/frame)
+    for i in range(18):
+        t += DT
+        cx = 180.0 + i * 13.2
+        kpts = make_pose(tilt_deg=10.0, body_height=body_h, cx=cx, ankle_y=540.0)
+        _, evts = _step_single(tracker, pid=360, kpts=kpts, t=t, frame_shape=HD_FRAME_SHAPE)
+        events.extend(evts)
+    assert tracker.tracks[360].peak_approach_speed_h_s >= 1.40
+
+    # Brief 0.40s (12 frames < 0.75s) trip/dive on ground -> latches onset
+    for _ in range(12):
+        t += DT
+        kpts_dive = _make_ground_collapse_pose(
+            cx=cx, ankle_y=540.0, body_height=body_h, torso_deg=66.0, leg_deg=72.0
+        )
+        _, evts = _step_single(tracker, pid=360, kpts=kpts_dive, t=t, frame_shape=HD_FRAME_SHAPE)
+        events.extend(evts)
+    assert tracker.tracks[360].crash_collapse_onset_mono is not None
+
+    # Bounces right back upright and keeps jogging -> onset MUST reset to None & 0 alerts!
+    for i in range(30):
+        t += DT
+        kpts_up = make_pose(tilt_deg=5.0, body_height=body_h, cx=cx + i * 4.0, ankle_y=540.0)
+        _, evts = _step_single(tracker, pid=360, kpts=kpts_up, t=t, frame_shape=HD_FRAME_SHAPE)
+        events.extend(evts)
+    assert tracker.tracks[360].crash_collapse_onset_mono is None
+    assert len(events) == 0, f"Brief 0.4s trip + quick upright bounce triggered FP: {events}"
+
+
+def test_case27_anti_fp_slow_controlled_lie_down_burpee_plank_zero_fp(
+    classifier: FallBiLSTMClassifier,
+) -> None:
+    """
+    Mandatory Real-World Anti-FP #6:
+    Slow controlled walk (< 1.4 H/s) into lie-down on bed AND slow controlled burpee /
+    arm-propped plank -> 0 alerts!
+    """
+    cfg = SystemConfig()
+    tracker = MultiPersonFallTracker(
+        StubBiLSTMClassifier(classifier, prob_fn=0.92),
+        cfg.pose,
+        cfg.bilstm,
+        cfg.anti_adl,
+        pit_fall_cfg=cfg.pit_fall,
+    )
+    t = 460.0
+    events = []
+    body_h = 180.0
+
+    # Part A: Slow walk (~0.6 H/s = 3.6 px/frame) -> slow 2.5s controlled lie-down on bed
+    cx = 260.0
+    for i in range(18):
+        t += DT
+        cx = 260.0 + i * 3.6
+        kpts = make_pose(tilt_deg=2.0, body_height=body_h, cx=cx, ankle_y=540.0)
+        _, evts = _step_single(tracker, pid=370, kpts=kpts, t=t, frame_shape=HD_FRAME_SHAPE)
+        events.extend(evts)
+    for i in range(75):
+        t += DT
+        frac = min(1.0, (i + 1) / 75.0)
+        kpts = make_pose(tilt_deg=82.0 * frac, body_height=body_h, cx=cx, ankle_y=540.0)
+        _, evts = _step_single(tracker, pid=370, kpts=kpts, t=t, frame_shape=HD_FRAME_SHAPE)
+        events.extend(evts)
+    for _ in range(36):
+        t += DT
+        kpts = make_pose(tilt_deg=82.0, body_height=body_h, cx=cx, ankle_y=540.0)
+        _, evts = _step_single(tracker, pid=370, kpts=kpts, t=t, frame_shape=HD_FRAME_SHAPE)
+        events.extend(evts)
+    assert len(events) == 0, f"Slow controlled lie-down triggered FP: {events}"
+
+    # Part B: Slow burpee / arm-propped plank (approach_speed < 1.4 H/s + arms vertically supporting shoulders)
+    t += 2.0
+    for i in range(15):
+        t += DT
+        kpts = make_pose(tilt_deg=0.0, body_height=body_h, cx=420.0 + i * 2.0, ankle_y=540.0)
+        _, evts = _step_single(tracker, pid=371, kpts=kpts, t=t, frame_shape=HD_FRAME_SHAPE)
+        events.extend(evts)
+    for i in range(45):
+        t += DT
+        frac = min(1.0, (i + 1) / 18.0)
+        kpts_plank = make_pose(
+            tilt_deg=70.0 * frac,
+            body_height=body_h,
+            cx=450.0,
+            ankle_y=540.0,
+        )
+        # Authentic high-plank support: elbows & wrists stacked directly underneath shoulders on floor
+        sh_xy = kpts_plank[[5, 6], :2]
+        wr_xy = np.stack([sh_xy[:, 0], np.full(2, 540.0, dtype=np.float32)], axis=-1)
+        el_xy = 0.5 * (sh_xy + wr_xy)
+        kpts_plank[[7, 8], :2] = (1.0 - frac) * kpts_plank[[7, 8], :2] + frac * el_xy
+        kpts_plank[[9, 10], :2] = (1.0 - frac) * kpts_plank[[9, 10], :2] + frac * wr_xy
+        _, evts = _step_single(tracker, pid=371, kpts=kpts_plank, t=t, frame_shape=HD_FRAME_SHAPE)
+        events.extend(evts)
+    assert tracker.tracks[371].peak_approach_speed_h_s < 1.40
+    assert len(events) == 0, f"Slow burpee/plank triggered FP: {events}"
+
+
+def test_case28_pit_fall_walking_away_and_rim_clipped_sewer_sink_positive(
+    classifier: FallBiLSTMClassifier,
+) -> None:
+    """
+    Positive Branch 2 (Sub-Mode 2C Rim-Clipped Sewer/Manhole Sink):
+    Pedestrian walks AWAY from camera (perspective height shrinks 260 -> 200px while head
+    rises slightly in image coords), then steps onto an open manhole: head & crown plunge
+    vertically (~0.30 local H), body height shrinks ~28% while bbox bottom stays pinned at
+    the manhole rim AND YOLO still hallucinates all 4 lower-body keypoints at the rim,
+    followed by complete disappearance >= 1.2s -> MUST confirm 1 PIT_FALL!
+    """
+    cfg = SystemConfig()
+    tracker = MultiPersonFallTracker(
+        StubBiLSTMClassifier(classifier, prob_fn=0.05),
+        cfg.pose,
+        cfg.bilstm,
+        cfg.anti_adl,
+        pit_fall_cfg=cfg.pit_fall,
+    )
+    t = 500.0
+    events = []
+
+    # 1. Walk away from camera for 1.0s (30 frames): height shrinks 260 -> 200, ankle_y moves up 620 -> 540
+    for i in range(30):
+        t += DT
+        frac = i / 29.0
+        h_cur = 260.0 - 60.0 * frac
+        cx_cur = 680.0 - 40.0 * frac
+        ank_cur = 620.0 - 80.0 * frac
+        kpts = make_pose(tilt_deg=1.0, body_height=h_cur, cx=cx_cur, ankle_y=ank_cur)
+        _, evts = _step_single(tracker, pid=401, kpts=kpts, t=t, frame_shape=HD_FRAME_SHAPE)
+        events.extend(evts)
+    assert len(events) == 0
+
+    # 2. Step onto manhole lid -> gravity-accelerated bottom-up sink over 0.37s (11 frames):
+    #    head/crown plunge ~0.32 * 200px with accelerating tail velocity > 1.6 H/s,
+    #    h shrinks 200 -> 136px (-32%), bot_y stays pinned at rim ~545px, AND YOLO still
+    #    hallucinates all 4 knees/ankles at the rim!
+    rim_y = 545.0
+    for i in range(11):
+        t += DT
+        frac = (i + 1) / 11.0
+        accel = frac ** 2.0  # true quadratic gravitational free-fall (0.5 * g * t^2)
+        h_cur = 200.0 - 68.0 * accel  # 200 -> 132 px (-34% shrink, peak_vy ~1.7 H/s)
+        cx_cur = 640.0 - 14.0 * frac  # tiny lateral drift (~0.07 H)
+        kpts = make_pose(tilt_deg=1.0, body_height=h_cur, cx=cx_cur, ankle_y=rim_y)
+        # Keep all 4 lower-body keypoints visible right on the manhole rim (simulating real YOLO11-Pose)
+        kpts[[13, 14, 15, 16], 2] = 0.75
+        bb = _visible_bbox_from_kpts(kpts)
+        _, evts = _step_single(tracker, pid=401, kpts=kpts, bbox=bb, t=t, frame_shape=HD_FRAME_SHAPE)
+        events.extend(evts)
+    assert len(events) == 0
+
+    # 3. Complete disappearance into open sewer for 1.30s (40 empty frames) -> MUST fire 1 PIT_FALL!
+    vanish_evts, _ = _step_empty(
+        tracker, n_frames=40, t_start=t, frame_shape=HD_FRAME_SHAPE
+    )
+    assert len(vanish_evts) == 1, f"Expected 1 PIT_FALL on rim-clipped sewer sink, got {vanish_evts}"
+    ev = vanish_evts[0]
+    assert ev.event_type == "PIT_FALL"
+    assert ev.person_id == 401
+    assert "rim-clipped sink" in ev.reason.lower()
+    assert len(tracker.active_vanished_markers) == 1
+    assert tracker.active_vanished_markers[0].event_type == "PIT_FALL"
+
+
+def test_case29_anti_fp_rim_clipped_sink_sideways_wall_crouch_and_walk_away_zero_fp(
+    classifier: FallBiLSTMClassifier,
+) -> None:
+    """
+    Anti-FP guards for Sub-Mode 2C (`rim_clipped_sink`):
+      A. Walking sideways behind a wall/bush (large horizontal dx) & vanishing -> 0 alerts.
+      B. Walking steadily away from camera (head rises) & fading out -> 0 alerts.
+      C. Fast vertical crouch in place followed by reappearance upright after 0.35s -> 0 alerts.
+    """
+    cfg = SystemConfig()
+    tracker = MultiPersonFallTracker(
+        StubBiLSTMClassifier(classifier, prob_fn=0.05),
+        cfg.pose,
+        cfg.bilstm,
+        cfg.anti_adl,
+        pit_fall_cfg=cfg.pit_fall,
+    )
+    events = []
+    t = 550.0
+
+    # Part A: Sideways walk behind low bush/wall (dx=120px >> dy=50px -> vert_dom fails)
+    for i in range(15):
+        t += DT
+        frac = i / 14.0
+        h_cur = 200.0 - 50.0 * frac
+        cx_cur = 500.0 + 130.0 * frac
+        kpts = make_pose(tilt_deg=2.0, body_height=h_cur, cx=cx_cur, ankle_y=540.0)
+        _, evts = _step_single(tracker, pid=410, kpts=kpts, t=t, frame_shape=HD_FRAME_SHAPE)
+        events.extend(evts)
+    vanish_a, t = _step_empty(tracker, n_frames=45, t_start=t, frame_shape=HD_FRAME_SHAPE)
+    events.extend(vanish_a)
+    assert len(events) == 0, f"Sideways walk behind wall triggered FP: {events}"
+
+    # Part B: Steady walk away from camera (head rises in image, never plunges) & fades out
+    t += 1.0
+    for i in range(25):
+        t += DT
+        frac = i / 24.0
+        h_cur = 240.0 - 80.0 * frac
+        kpts = make_pose(tilt_deg=0.0, body_height=h_cur, cx=640.0, ankle_y=620.0 - 120.0 * frac)
+        _, evts = _step_single(tracker, pid=411, kpts=kpts, t=t, frame_shape=HD_FRAME_SHAPE)
+        events.extend(evts)
+    vanish_b, t = _step_empty(tracker, n_frames=45, t_start=t, frame_shape=HD_FRAME_SHAPE)
+    events.extend(vanish_b)
+    assert len(events) == 0, f"Walking away from camera triggered FP: {events}"
+
+    # Part C: Fast vertical drop/crouch + 0.35s dropout + upright person stands right back up -> 0 alerts
+    t += 1.0
+    for i in range(12):
+        t += DT
+        frac = (i + 1) / 12.0
+        h_cur = 200.0 - 58.0 * frac
+        kpts = make_pose(tilt_deg=1.0, body_height=h_cur, cx=640.0, ankle_y=545.0)
+        _, evts = _step_single(tracker, pid=412, kpts=kpts, t=t, frame_shape=HD_FRAME_SHAPE)
+        events.extend(evts)
+    # Brief 0.35s dropout (10 frames < 1.2s) then upright reappearance with new ByteTrack ID 413
+    _, t = _step_empty(tracker, n_frames=10, t_start=t, frame_shape=HD_FRAME_SHAPE)
+    for _ in range(45):
+        t += DT
+        kpts_up = make_pose(tilt_deg=2.0, body_height=200.0, cx=642.0, ankle_y=545.0)
+        _, evts = _step_single(tracker, pid=413, kpts=kpts_up, t=t, frame_shape=HD_FRAME_SHAPE)
+        events.extend(evts)
+    assert len(events) == 0, f"Crouch with upright reappearance triggered FP: {events}"
+
+    # Part D: Slow constant-speed descent (~0.65 H/s, e.g. walking down stairs) & vanishing -> 0 alerts
+    t += 1.0
+    for i in range(15):
+        t += DT
+        frac = (i + 1) / 15.0
+        h_cur = 200.0 - 58.0 * frac  # constant ~0.58 H/s < 1.35 H/s threshold
+        kpts = make_pose(tilt_deg=1.0, body_height=h_cur, cx=640.0, ankle_y=545.0)
+        _, evts = _step_single(tracker, pid=414, kpts=kpts, t=t, frame_shape=HD_FRAME_SHAPE)
+        events.extend(evts)
+    vanish_d, _ = _step_empty(tracker, n_frames=45, t_start=t, frame_shape=HD_FRAME_SHAPE)
+    assert len(vanish_d) == 0, f"Slow stair-like descent triggered FP: {vanish_d}"

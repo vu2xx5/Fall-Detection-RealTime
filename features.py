@@ -19,6 +19,18 @@ CORE_KEYPOINT_INDICES = (0, 5, 6, 11, 12)  # nose, l_shoulder, r_shoulder, l_hip
 TORSO_KEYPOINT_INDICES = (5, 6, 11, 12)
 
 
+def _coerce_kpts_17x3(kpts: np.ndarray | None) -> np.ndarray | None:
+    """Safely view/reshape input keypoints as (17, 3) float32, returning None if malformed."""
+    if kpts is None:
+        return None
+    arr = np.asarray(kpts, dtype=np.float32)
+    if arr.ndim == 2 and arr.shape[0] >= 17 and arr.shape[1] >= 3:
+        return arr[:17, :3]
+    if arr.size >= 17 * 3 and arr.size % 3 == 0:
+        return arr.reshape(-1, 3)[:17]
+    return None
+
+
 def normalize_frame(kpts: np.ndarray, min_conf: float = 0.20) -> np.ndarray:
     """
     Exact replica of notebook `normalize_frame(kpts)`:
@@ -27,8 +39,8 @@ def normalize_frame(kpts: np.ndarray, min_conf: float = 0.20) -> np.ndarray:
       - out[51]:   person keypoint tight-bbox aspect ratio clip(w / h, 0, 5)
     """
     out = np.zeros(RAW_DIM, dtype=np.float32)
-    kpts_arr = np.asarray(kpts, dtype=np.float32).reshape(-1, 3)[:17]
-    if len(kpts_arr) != 17:
+    kpts_arr = _coerce_kpts_17x3(kpts)
+    if kpts_arr is None:
         return out
 
     x, y, c = kpts_arr.T
@@ -40,13 +52,14 @@ def normalize_frame(kpts: np.ndarray, min_conf: float = 0.20) -> np.ndarray:
     ymin, ymax = y[valid].min(), y[valid].max()
     w, h = max(float(xmax - xmin), 1e-5), max(float(ymax - ymin), 1e-5)
 
-    xy = np.stack(
-        [
-            np.where(valid, np.clip((x - xmin) / w, 0.0, 1.0), 0.0),
-            np.where(valid, np.clip((y - ymin) / h, 0.0, 1.0), 0.0),
-        ],
-        axis=1,
-    )
+    with np.errstate(invalid="ignore", over="ignore"):
+        xy = np.stack(
+            [
+                np.where(valid, np.clip((x - xmin) / w, 0.0, 1.0), 0.0),
+                np.where(valid, np.clip((y - ymin) / h, 0.0, 1.0), 0.0),
+            ],
+            axis=1,
+        )
     out[:51] = np.stack([xy[:, 0], xy[:, 1], np.where(valid, c, 0.0)], axis=1).ravel()
     out[51] = np.clip(w / h, 0.0, 5.0)
     return out
@@ -74,10 +87,19 @@ def build_features(raw: np.ndarray, min_conf: float = 0.20) -> np.ndarray:
     if raw_arr.ndim == 2:
         raw_arr = raw_arr[None, ...]
         squeeze_batch = True
+    elif raw_arr.ndim != 3:
+        raise ValueError(
+            f"Expected 2D (T, {RAW_DIM}) or 3D (N, T, {RAW_DIM}) raw array, got shape {raw_arr.shape}"
+        )
 
     n, t, d = raw_arr.shape
     if d != RAW_DIM:
         raise ValueError(f"Expected raw feature dim {RAW_DIM}, got {d}")
+    if n == 0 or t == 0:
+        empty = np.zeros((n, t, FEATURE_DIM), dtype=np.float32)
+        return empty[0] if squeeze_batch else empty
+    if not np.all(np.isfinite(raw_arr)):
+        raw_arr = np.nan_to_num(raw_arr, nan=0.0, posinf=0.0, neginf=0.0)
 
     a = raw_arr[..., :51].reshape(n, t, 17, 3)
     xy, conf = a[..., :2], a[..., 2]
@@ -125,7 +147,16 @@ def standardize_features(
     features: np.ndarray, mean: np.ndarray, std: np.ndarray
 ) -> np.ndarray:
     """Standardize engineered features with training statistics: (x - mean) / std."""
-    return ((features - mean) / std).astype(np.float32)
+    f_arr = np.asarray(features, dtype=np.float32)
+    m_arr = np.asarray(mean, dtype=np.float32)
+    s_arr = np.asarray(std, dtype=np.float32)
+    if not np.all(np.isfinite(f_arr)):
+        f_arr = np.nan_to_num(f_arr, nan=0.0, posinf=0.0, neginf=0.0)
+    if not np.all(np.isfinite(m_arr)):
+        m_arr = np.nan_to_num(m_arr, nan=0.0, posinf=0.0, neginf=0.0)
+    if np.any(s_arr == 0.0) or not np.all(np.isfinite(s_arr)):
+        s_arr = np.where(np.isfinite(s_arr) & (s_arr != 0.0), s_arr, np.float32(1.0))
+    return ((f_arr - m_arr) / s_arr).astype(np.float32)
 
 
 @dataclass(frozen=True)
@@ -207,8 +238,9 @@ def extract_frame_sample(
     Evaluate keypoint quality, reject noisy/heavily-occluded frames (< 0.20 confidence),
     and compute the 52-dim normalized frame vector plus pixel-scale metadata.
     """
-    kpts_arr = np.asarray(kpts, dtype=np.float32).reshape(-1, 3)[:17]
-    if len(kpts_arr) != 17:
+    ts_mono = float(timestamp_mono) if np.isfinite(timestamp_mono) else 0.0
+    kpts_arr = _coerce_kpts_17x3(kpts)
+    if kpts_arr is None:
         zeros_k = np.zeros((17, 3), dtype=np.float32)
         return FramePoseSample(
             raw_52=np.zeros(RAW_DIM, dtype=np.float32),
@@ -228,7 +260,7 @@ def extract_frame_sample(
             leg_angle=0.0,
             leg_dy_ratio=0.0,
             is_noisy_or_occluded=True,
-            timestamp_mono=float(timestamp_mono),
+            timestamp_mono=ts_mono,
         )
 
     x, y, c = kpts_arr.T
@@ -271,7 +303,7 @@ def extract_frame_sample(
             leg_angle=0.0,
             leg_dy_ratio=0.0,
             is_noisy_or_occluded=True,
-            timestamp_mono=float(timestamp_mono),
+            timestamp_mono=ts_mono,
         )
 
     raw_52 = normalize_frame(kpts_arr, min_conf=min_kpt_conf)
@@ -434,7 +466,7 @@ def extract_frame_sample(
         sh_line_ok=sh_line_ok,
         sh_line_angle=sh_line_angle,
         leg_dy_scale_ratio=leg_dy_scale_ratio,
-        timestamp_mono=float(timestamp_mono),
+        timestamp_mono=ts_mono,
         head_below_sh_ratio=head_below_sh_ratio,
         thigh_ok=thigh_ok,
         thigh_angle=thigh_angle,
@@ -570,8 +602,21 @@ def compute_window_kinematics(
     monotonic fall ramps, and matches identical visible keypoint indices across pairs so
     partial occlusion flickering never teleports anchor midpoints.
     """
-    curr = samples[-1]
     n = len(samples)
+    if n == 0:
+        return WindowKinematics(
+            max_core_velocity=0.0,
+            max_downward_velocity=0.0,
+            max_torso_angle_rate=0.0,
+            max_raw_aspect_rate=0.0,
+            max_damped_aspect_rate=0.0,
+            curr_aspect=0.0,
+            curr_torso_angle=0.0,
+            curr_torso_dy=0.0,
+            curr_torso_ok=False,
+            curr_h_px=0.0,
+        )
+    curr = samples[-1]
     if n < 2:
         return WindowKinematics(
             max_core_velocity=0.0,

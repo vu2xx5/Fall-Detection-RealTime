@@ -15,10 +15,11 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Iterable, Sequence
 
 import cv2
 import numpy as np
@@ -78,6 +79,150 @@ def classify_prompt_category(label: str) -> str:
     return "other"
 
 
+_OUTDOOR_TRIGGER_CATEGORIES: frozenset[str] = frozenset(
+    {"vehicle", "two_wheeler", "motorcycle", "hazard"}
+)
+
+
+def find_local_env_weights(
+    weights: str | Path | None,
+    fallback_weights: str | Path | None = None,
+    extra_candidates: Sequence[str | Path] | None = ("yolo11s-seg.pt", "yolo11n-seg.pt"),
+    base_dir: str | Path | None = None,
+) -> str | None:
+    """
+    Pure disk lookup returning the first existing local scene-guard weight file path
+    without triggering an Ultralytics hub download.
+
+    Checks candidates in priority order `[weights, fallback_weights, *extra_candidates]`.
+    When `base_dir` is provided, relative paths are checked strictly under `base_dir`;
+    otherwise relative paths check CWD first and then `PROJECT_DIR`.
+    """
+    project_dir = Path(__file__).resolve().parent
+    base_path = Path(base_dir).expanduser() if base_dir is not None else None
+    candidates: list[str | Path | None] = [weights, fallback_weights]
+    if extra_candidates:
+        candidates.extend(extra_candidates)
+
+    seen: set[str] = set()
+    for spec in candidates:
+        raw = str(spec or "").strip()
+        if not raw or raw in seen:
+            continue
+        seen.add(raw)
+        p = Path(raw).expanduser()
+        if p.is_absolute():
+            if p.is_file():
+                return str(p)
+        elif base_path is not None:
+            cand = base_path / p
+            if cand.is_file():
+                return str(cand)
+        else:
+            if p.is_file():
+                return str(p.resolve())
+            proj_cand = project_dir / p
+            if proj_cand.is_file():
+                return str(proj_cand)
+    return None
+
+
+def has_local_env_weights(
+    weights: str | Path | None,
+    fallback_weights: str | Path | None = None,
+    base_dir: str | Path | None = None,
+) -> bool:
+    """
+    Check whether either scene-guard weight path already exists on disk without
+    triggering an Ultralytics hub download.
+    """
+    return (
+        find_local_env_weights(
+            weights,
+            fallback_weights=fallback_weights,
+            extra_candidates=(),
+            base_dir=base_dir,
+        )
+        is not None
+    )
+
+
+def has_outdoor_traffic_or_hazard(obstacles: Iterable[Any] | None) -> bool:
+    """
+    Return True when any detected obstacle belongs to outdoor traffic
+    (`vehicle`, `two_wheeler`, `motorcycle`) or dynamic road `hazard` categories
+    (excluding indoor furniture and animals).
+    """
+    if obstacles is None:
+        return False
+    for obs in obstacles:
+        cat = obs.get("category") if isinstance(obs, dict) else getattr(obs, "category", None)
+        if str(cat or "").strip().lower() in _OUTDOOR_TRIGGER_CATEGORIES:
+            return True
+    return False
+
+
+def compute_fps_normalized_stride(
+    base_stride: int,
+    effective_fps: float,
+    target_hz: float,
+) -> int:
+    """
+    Scale a frame-based scene-guard stride upward for high-FPS streams so inference
+    frequency stays bounded near `target_hz` without ever shrinking below `base_stride`.
+    """
+    try:
+        if isinstance(base_stride, bool):
+            floor_stride = 1
+        else:
+            b_val = float(base_stride)
+            floor_stride = max(1, int(round(b_val))) if math.isfinite(b_val) else 1
+    except (TypeError, ValueError):
+        floor_stride = 1
+    try:
+        eff_fps = float(effective_fps)
+        hz = float(target_hz)
+    except (TypeError, ValueError):
+        return floor_stride
+    if not (math.isfinite(eff_fps) and math.isfinite(hz) and eff_fps > 0.0 and hz > 0.0):
+        return floor_stride
+    ratio = eff_fps / hz
+    if not math.isfinite(ratio):
+        return floor_stride
+    return max(floor_stride, max(1, int(round(ratio))))
+
+
+def _sanitize_bbox_xyxy(bbox: Any) -> np.ndarray | None:
+    """Return a finite, ordered (4,) float32 [x1, y1, x2, y2] bbox or None if invalid."""
+    if bbox is None:
+        return None
+    try:
+        arr = np.asarray(bbox, dtype=np.float32).reshape(-1)
+    except (TypeError, ValueError):
+        return None
+    if arr.size < 4 or not np.all(np.isfinite(arr[:4])):
+        return None
+    x1, y1, x2, y2 = float(arr[0]), float(arr[1]), float(arr[2]), float(arr[3])
+    if x1 > x2:
+        x1, x2 = x2, x1
+    if y1 > y2:
+        y1, y2 = y2, y1
+    return np.array([x1, y1, x2, y2], dtype=np.float32)
+
+
+def _sanitize_polygon(poly: Any) -> np.ndarray | None:
+    """Return a finite (K, 2) float32 polygon with K >= 3, or None if invalid."""
+    if poly is None:
+        return None
+    try:
+        pts = np.asarray(poly, dtype=np.float32)
+    except (TypeError, ValueError):
+        return None
+    if pts.ndim != 2 or pts.shape[0] < 3 or pts.shape[1] != 2 or not np.all(np.isfinite(pts)):
+        return None
+    return pts
+
+
 @dataclass
 class TrackedObstacle:
     """Tracked vehicle, two-wheeler, static obstacle, animal, or dynamic road hazard."""
@@ -113,13 +258,20 @@ class TrackedObstacle:
 
     def contains_point(self, px: float, py: float, pad_px: float = 0.0) -> bool:
         """Pixel-accurate point-in-polygon check when segmentation mask exists, else bbox."""
-        x1, y1, x2, y2 = [float(v) for v in self.bbox_xyxy]
-        if not (x1 - pad_px <= px <= x2 + pad_px and y1 - pad_px <= py <= y2 + pad_px):
+        fpx, fpy, fpad = float(px), float(py), float(pad_px)
+        if not (math.isfinite(fpx) and math.isfinite(fpy) and math.isfinite(fpad)):
             return False
-        if self.mask_polygon is not None and len(self.mask_polygon) >= 3:
-            poly = np.asarray(self.mask_polygon, dtype=np.float32).reshape(-1, 1, 2)
-            dist = cv2.pointPolygonTest(poly, (float(px), float(py)), True)
-            return dist >= -float(pad_px)
+        bb = _sanitize_bbox_xyxy(self.bbox_xyxy)
+        if bb is None:
+            return False
+        x1, y1, x2, y2 = float(bb[0]), float(bb[1]), float(bb[2]), float(bb[3])
+        if not (x1 - fpad <= fpx <= x2 + fpad and y1 - fpad <= fpy <= y2 + fpad):
+            return False
+        poly_pts = _sanitize_polygon(self.mask_polygon)
+        if poly_pts is not None:
+            poly = poly_pts.reshape(-1, 1, 2)
+            dist = cv2.pointPolygonTest(poly, (fpx, fpy), True)
+            return dist >= -fpad
         return True
 
     def overlap_fraction_with_bbox(
@@ -131,21 +283,27 @@ class TrackedObstacle:
         is available (solving diagonal parked-car bbox over-coverage!), or exact area overlap
         for bbox-only detectors (e.g. RT-DETR).
         """
-        tx1, ty1, tx2, ty2 = [float(v) for v in target_bbox[:4]]
+        tbb = _sanitize_bbox_xyxy(target_bbox)
+        obb = _sanitize_bbox_xyxy(self.bbox_xyxy)
+        if tbb is None or obb is None:
+            return 0.0
+        tx1, ty1, tx2, ty2 = float(tbb[0]), float(tbb[1]), float(tbb[2]), float(tbb[3])
         tw = max(tx2 - tx1, 1.0)
         th = max(ty2 - ty1, 1.0)
-        ox1, oy1, ox2, oy2 = [float(v) for v in self.bbox_xyxy[:4]]
+        ox1, oy1, ox2, oy2 = float(obb[0]), float(obb[1]), float(obb[2]), float(obb[3])
         ix1, iy1 = max(tx1, ox1), max(ty1, oy1)
         ix2, iy2 = min(tx2, ox2), min(ty2, oy2)
         if ix2 <= ix1 or iy2 <= iy1:
             return 0.0
 
-        if self.mask_polygon is not None and len(self.mask_polygon) >= 3:
-            poly = np.asarray(self.mask_polygon, dtype=np.float32).reshape(-1, 1, 2)
-            xs = np.linspace(tx1 + 0.1 * tw, tx2 - 0.1 * tw, grid_n)
-            ys = np.linspace(ty1 + 0.1 * th, ty2 - 0.1 * th, grid_n)
+        poly_pts = _sanitize_polygon(self.mask_polygon)
+        if poly_pts is not None:
+            gn = max(1, int(grid_n))
+            poly = poly_pts.reshape(-1, 1, 2)
+            xs = np.linspace(tx1 + 0.1 * tw, tx2 - 0.1 * tw, gn)
+            ys = np.linspace(ty1 + 0.1 * th, ty2 - 0.1 * th, gn)
             hits = 0
-            total = grid_n * grid_n
+            total = gn * gn
             for gy in ys:
                 for gx in xs:
                     if cv2.pointPolygonTest(poly, (float(gx), float(gy)), False) >= 0.0:
@@ -157,13 +315,17 @@ class TrackedObstacle:
 
 
 def _bbox_iou(a: np.ndarray, b: np.ndarray) -> float:
-    ix1, iy1 = max(float(a[0]), float(b[0])), max(float(a[1]), float(b[1]))
-    ix2, iy2 = min(float(a[2]), float(b[2])), min(float(a[3]), float(b[3]))
+    ba = _sanitize_bbox_xyxy(a)
+    bb = _sanitize_bbox_xyxy(b)
+    if ba is None or bb is None:
+        return 0.0
+    ix1, iy1 = max(float(ba[0]), float(bb[0])), max(float(ba[1]), float(bb[1]))
+    ix2, iy2 = min(float(ba[2]), float(bb[2])), min(float(ba[3]), float(bb[3]))
     inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
     if inter <= 0.0:
         return 0.0
-    area_a = max(0.0, float(a[2] - a[0])) * max(0.0, float(a[3] - a[1]))
-    area_b = max(0.0, float(b[2] - b[0])) * max(0.0, float(b[3] - b[1]))
+    area_a = max(0.0, float(ba[2] - ba[0])) * max(0.0, float(ba[3] - ba[1]))
+    area_b = max(0.0, float(bb[2] - bb[0])) * max(0.0, float(bb[3] - bb[1]))
     return float(inter / max(area_a + area_b - inter, 1e-6))
 
 
@@ -195,17 +357,43 @@ class ROIZoneManager:
         p = Path(path)
         if not p.is_file():
             raise FileNotFoundError(f"ROI config JSON not found at: {p}")
-        data = json.loads(p.read_text(encoding="utf-8"))
+        try:
+            text = p.read_text(encoding="utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"Invalid UTF-8 encoding in ROI config JSON {p}: {exc}") from exc
+        data = json.loads(text)
         return cls.from_dict(data)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ROIZoneManager":
+        if not isinstance(data, dict):
+            raise ValueError(
+                f"ROI config must be a JSON object (dict), got {type(data).__name__}."
+            )
+
         def _parse(key: str) -> list[ROIPolygon]:
+            raw_zones = data.get(key, [])
+            if raw_zones is None:
+                return []
+            if not isinstance(raw_zones, (list, tuple)):
+                raise ValueError(
+                    f"ROI config field {key!r} must be a list of zone objects, got {type(raw_zones).__name__}."
+                )
             out: list[ROIPolygon] = []
-            for idx, entry in enumerate(data.get(key, []) or []):
-                pts = np.asarray(entry.get("polygon", []), dtype=np.float32)
-                if pts.ndim == 2 and pts.shape[0] >= 3 and pts.shape[1] == 2:
-                    out.append(ROIPolygon(name=str(entry.get("name", f"{key}_{idx}")), points_norm=pts))
+            for idx, entry in enumerate(raw_zones):
+                if not isinstance(entry, dict):
+                    logger.warning("Skipping malformed ROI entry %s[%d]: expected dict.", key, idx)
+                    continue
+                pts = _sanitize_polygon(entry.get("polygon", []))
+                if pts is None:
+                    logger.warning(
+                        "Skipping malformed ROI polygon %s[%d] (%r).",
+                        key,
+                        idx,
+                        entry.get("name", f"{key}_{idx}"),
+                    )
+                    continue
+                out.append(ROIPolygon(name=str(entry.get("name", f"{key}_{idx}")), points_norm=pts))
             return out
 
         return cls(
@@ -224,15 +412,23 @@ class ROIZoneManager:
         if h <= 0 or w <= 0:
             return None
         px, py = float(pt_xy[0]), float(pt_xy[1])
+        if not (math.isfinite(px) and math.isfinite(py)):
+            return None
         for z in zones:
-            poly_px = np.column_stack([z.points_norm[:, 0] * w, z.points_norm[:, 1] * h]).astype(np.float32)
+            pts_norm = _sanitize_polygon(getattr(z, "points_norm", None))
+            if pts_norm is None:
+                continue
+            poly_px = np.column_stack([pts_norm[:, 0] * w, pts_norm[:, 1] * h]).astype(np.float32)
             if cv2.pointPolygonTest(poly_px.reshape(-1, 1, 2), (px, py), False) >= 0.0:
                 return z.name
         return None
 
     def is_in_ignore_zone(self, bbox_xyxy: np.ndarray, frame_shape: tuple[int, int] | None) -> bool:
-        cx = 0.5 * float(bbox_xyxy[0] + bbox_xyxy[2])
-        cy = 0.5 * float(bbox_xyxy[1] + bbox_xyxy[3])
+        bb = _sanitize_bbox_xyxy(bbox_xyxy)
+        if bb is None:
+            return False
+        cx = 0.5 * float(bb[0] + bb[2])
+        cy = 0.5 * float(bb[1] + bb[3])
         return self._point_in_zones(self.ignore_zones, (cx, cy), frame_shape) is not None
 
     def match_safe_exit(self, pt_xy: tuple[float, float], frame_shape: tuple[int, int] | None) -> str | None:
@@ -270,14 +466,24 @@ class HeavySceneGuard:
         self.device = str(device)
         self.imgsz = int(imgsz)
         self.conf = float(conf)
-        self.detect_stride = max(1, int(detect_stride))
+        self.detect_stride: int = 3
+        self.set_detect_stride(detect_stride)
         self.prompts = tuple(prompts)
-        self.obstacle_memory_seconds = float(obstacle_memory_seconds)
-        self.hazard_memory_seconds = float(hazard_memory_seconds)
+        self.obstacle_memory_seconds = (
+            max(0.1, float(obstacle_memory_seconds))
+            if math.isfinite(float(obstacle_memory_seconds))
+            else 1.2
+        )
+        self.hazard_memory_seconds = (
+            max(0.5, float(hazard_memory_seconds))
+            if math.isfinite(float(hazard_memory_seconds))
+            else 15.0
+        )
 
         self._model: Any = None
         self._model_kind: str = "none"
         self._frame_counter: int = 0
+        self._last_detect_frame: int | None = None
         self._next_obs_id: int = 1
         self.obstacles: dict[int, TrackedObstacle] = {}
         # Recent snapshot history of MOVING vehicle masks/boxes for occlusion checking around vanish time
@@ -285,6 +491,33 @@ class HeavySceneGuard:
 
         if load_model:
             self._load_scene_model()
+
+    def set_detect_stride(self, stride: int) -> int:
+        """Dynamically adjust scene inference stride in frames (clamped >= 1)."""
+        if isinstance(stride, bool):
+            return self.detect_stride
+        try:
+            val = float(stride)
+        except (TypeError, ValueError):
+            return self.detect_stride
+        if not math.isfinite(val):
+            return self.detect_stride
+        self.detect_stride = max(1, int(round(val)))
+        return self.detect_stride
+
+    @staticmethod
+    def has_outdoor_traffic_or_hazard(obstacles: Iterable[Any] | None) -> bool:
+        """Return True if any obstacle indicates outdoor traffic or a road hazard."""
+        return has_outdoor_traffic_or_hazard(obstacles)
+
+    @staticmethod
+    def compute_fps_normalized_stride(
+        base_stride: int,
+        effective_fps: float,
+        target_hz: float,
+    ) -> int:
+        """Return an FPS-normalized scene-guard stride clamped >= `base_stride`."""
+        return compute_fps_normalized_stride(base_stride, effective_fps, target_hz)
 
     def _init_single_model(self, weights_name: str) -> tuple[Any, str]:
         import ultralytics
@@ -310,14 +543,21 @@ class HeavySceneGuard:
         from model import resolve_device
 
         self._resolved_device = str(resolve_device(self.device))
+        project_dir = Path(__file__).resolve().parent
         for candidate in (self.weights, self.fallback_weights):
-            if not candidate:
+            spec = str(candidate or "").strip()
+            if not spec:
                 continue
+            cand_path = Path(spec).expanduser()
+            if not cand_path.is_file() and not cand_path.is_absolute():
+                proj_cand = project_dir / cand_path
+                if proj_cand.is_file():
+                    spec = str(proj_cand)
             try:
-                self._model, self._model_kind = self._init_single_model(candidate)
+                self._model, self._model_kind = self._init_single_model(spec)
                 logger.info(
                     "Loaded HeavySceneGuard model: %s (kind=%s) on %s (stride=%d imgsz=%d)",
-                    candidate,
+                    spec,
                     self._model_kind,
                     self._resolved_device,
                     self.detect_stride,
@@ -325,13 +565,18 @@ class HeavySceneGuard:
                 )
                 return
             except Exception as exc:
-                logger.warning("Could not load scene model %r (%s); trying fallback.", candidate, exc)
+                logger.warning("Could not load scene model %r (%s); trying fallback.", spec, exc)
         logger.warning("HeavySceneGuard running without neural scene model (ROI & physics rules remain active).")
 
     def update_from_frame(self, frame: np.ndarray, now_mono: float) -> list[TrackedObstacle]:
         """Run scene segmentation/detection every `detect_stride` frames and update obstacle tracks."""
         self._frame_counter += 1
-        if self._model is not None and ((self._frame_counter - 1) % self.detect_stride == 0):
+        should_run = (
+            self._last_detect_frame is None
+            or (self._frame_counter - self._last_detect_frame) >= self.detect_stride
+        )
+        if self._model is not None and should_run:
+            self._last_detect_frame = self._frame_counter
             try:
                 dev = getattr(self, "_resolved_device", "cpu")
                 results = self._model.predict(
@@ -341,6 +586,7 @@ class HeavySceneGuard:
                 self.update_obstacles(detections, now_mono)
             except Exception as exc:
                 logger.debug("HeavySceneGuard frame inference skipped: %s", exc)
+                self._prune_expired(now_mono)
         else:
             self._prune_expired(now_mono)
         return list(self.obstacles.values())
@@ -356,27 +602,34 @@ class HeavySceneGuard:
 
         out: list[dict[str, Any]] = []
         for i in range(len(xyxy)):
+            bb = _sanitize_bbox_xyxy(xyxy[i, :4])
+            conf_i = float(confs[i])
+            if bb is None or not math.isfinite(conf_i):
+                continue
             cls_id = int(clss[i])
             if self._model_kind in ("yolo", "rtdetr"):
                 if cls_id not in _COCO_CLASS_MAP:
                     continue
                 cat, lbl = _COCO_CLASS_MAP[cls_id]
             else:
-                lbl = str(names.get(cls_id, self.prompts[cls_id] if cls_id < len(self.prompts) else "other"))
+                default_lbl = (
+                    self.prompts[cls_id] if 0 <= cls_id < len(self.prompts) else "other"
+                )
+                lbl = str(names.get(cls_id, default_lbl))
                 cat = classify_prompt_category(lbl)
                 if cat == "other":
                     continue
-            poly = None
-            if masks_xy is not None and i < len(masks_xy):
-                pts = np.asarray(masks_xy[i], dtype=np.float32)
-                if pts.ndim == 2 and pts.shape[0] >= 3 and pts.shape[1] == 2:
-                    poly = pts
+            poly = (
+                _sanitize_polygon(masks_xy[i])
+                if (masks_xy is not None and i < len(masks_xy))
+                else None
+            )
             out.append(
                 {
                     "category": cat,
                     "label": lbl,
-                    "bbox_xyxy": xyxy[i, :4],
-                    "confidence": float(confs[i]),
+                    "bbox_xyxy": bb,
+                    "confidence": conf_i,
                     "mask_polygon": poly,
                 }
             )
@@ -389,15 +642,25 @@ class HeavySceneGuard:
         Match new obstacle observations to tracked obstacles, compute per-obstacle pixel speed,
         and classify MOVING vehicles vs STATIC parked cars / tables / road hazards.
         """
+        if not math.isfinite(float(now_mono)):
+            return list(self.obstacles.values())
         matched_ids: set[int] = set()
         for det in detections:
+            if not isinstance(det, dict) or "category" not in det or "bbox_xyxy" not in det:
+                continue
             cat = str(det["category"])
             lbl = str(det.get("label", cat))
-            bbox = np.asarray(det["bbox_xyxy"], dtype=np.float32).reshape(4)
-            conf = float(det.get("confidence", 0.8))
-            poly = det.get("mask_polygon")
-            if poly is not None:
-                poly = np.asarray(poly, dtype=np.float32).reshape(-1, 2)
+            bbox = _sanitize_bbox_xyxy(det["bbox_xyxy"])
+            if bbox is None:
+                continue
+            raw_conf = det.get("confidence", 0.8)
+            try:
+                conf = float(raw_conf)
+            except (TypeError, ValueError):
+                conf = 0.0
+            if not math.isfinite(conf):
+                conf = 0.0
+            poly = _sanitize_polygon(det.get("mask_polygon"))
 
             cx = 0.5 * float(bbox[0] + bbox[2])
             cy = 0.5 * float(bbox[1] + bbox[3])
@@ -484,15 +747,21 @@ class HeavySceneGuard:
         return list(self.obstacles.values())
 
     def _prune_expired(self, now_mono: float) -> None:
+        if not math.isfinite(float(now_mono)):
+            return
         expired = [
             oid
             for oid, tr in self.obstacles.items()
-            if (now_mono - tr.last_seen_mono)
+            if (now_mono - tr.last_seen_mono) < 0.0
+            or (now_mono - tr.last_seen_mono)
             > (self.hazard_memory_seconds if tr.category == "hazard" else self.obstacle_memory_seconds)
         ]
         for oid in expired:
             del self.obstacles[oid]
-        while self._moving_vehicle_history and (now_mono - self._moving_vehicle_history[0][0]) > 3.0:
+        while self._moving_vehicle_history and (
+            (now_mono - self._moving_vehicle_history[0][0]) > 3.0
+            or (now_mono - self._moving_vehicle_history[0][0]) < 0.0
+        ):
             self._moving_vehicle_history.popleft()
 
     def is_occluded_by_moving_vehicle(
@@ -503,15 +772,22 @@ class HeavySceneGuard:
         around the moment they vanished (`vanish_mono - 0.65s .. now_mono`).
         Parked cars and static tables NEVER trigger this guard!
         """
+        pbb = _sanitize_bbox_xyxy(person_bbox)
+        if pbb is None or not (math.isfinite(float(vanish_mono)) and math.isfinite(float(now_mono))):
+            return False
         candidates: list[TrackedObstacle] = [
-            tr for tr in self.obstacles.values() if tr.category == "vehicle" and tr.is_moving
+            tr
+            for tr in self.obstacles.values()
+            if tr.category == "vehicle"
+            and tr.is_moving
+            and (vanish_mono - 0.65) <= tr.last_seen_mono <= (now_mono + 0.1)
         ]
         for ts, hist_obs in self._moving_vehicle_history:
             if (vanish_mono - 0.65) <= ts <= (now_mono + 0.1):
                 candidates.extend(hist_obs)
 
         for veh in candidates:
-            if veh.overlap_fraction_with_bbox(person_bbox) >= 0.22:
+            if veh.overlap_fraction_with_bbox(pbb) >= 0.22:
                 return True
         return False
 
@@ -521,17 +797,29 @@ class HeavySceneGuard:
         last_head_y: float | None,
         dy_down_norm: float,
         dx_abs_norm: float,
+        approach_speed_norm: float = 0.0,
     ) -> bool:
         """
-        True ONLY when a person moves horizontally into the UPPER CABIN DOOR region
+        True ONLY when a person moves slowly & horizontally into the UPPER CABIN DOOR region
         (`top 60%`) of a STATIC parked car with low downward plunge velocity.
-        Falls plunging into the LOWER `bottom 40%` underbody/ground are NEVER suppressed!
+        High-speed approaches (`approach_speed_norm >= 1.35` body-heights/s) and falls
+        plunging into the LOWER `bottom 40%` underbody/ground are NEVER suppressed!
         """
+        pbb = _sanitize_bbox_xyxy(person_bbox)
+        if pbb is None:
+            return False
+        if not (math.isfinite(float(dy_down_norm)) and math.isfinite(float(dx_abs_norm))):
+            return False
+        if np.isfinite(approach_speed_norm) and float(approach_speed_norm) >= 1.35:
+            return False
         if dy_down_norm >= 0.35 or dx_abs_norm < 0.80 * max(dy_down_norm, 0.01):
             return False
 
-        px = 0.5 * float(person_bbox[0] + person_bbox[2])
-        py_head = float(last_head_y) if last_head_y is not None else float(person_bbox[1])
+        px = 0.5 * float(pbb[0] + pbb[2])
+        if last_head_y is not None and math.isfinite(float(last_head_y)):
+            py_head = float(last_head_y)
+        else:
+            py_head = float(pbb[1])
 
         for obs in self.obstacles.values():
             if obs.category != "vehicle" or obs.is_moving:
@@ -541,25 +829,60 @@ class HeavySceneGuard:
             cabin_bottom_y = vy1 + 0.60 * vh
             if py_head <= cabin_bottom_y and (
                 obs.contains_point(px, py_head, pad_px=0.12 * vh)
-                or obs.overlap_fraction_with_bbox(person_bbox) >= 0.28
+                or obs.overlap_fraction_with_bbox(pbb) >= 0.28
             ):
                 return True
         return False
 
-    def find_static_occluder(self, person_bbox: np.ndarray) -> TrackedObstacle | None:
-        """Find an overlapping or adjacent STATIC parked car or table/desk for context tagging."""
-        pcx = 0.5 * float(person_bbox[0] + person_bbox[2])
-        pcy = 0.5 * float(person_bbox[1] + person_bbox[3])
-        p_scale = max(float(person_bbox[2] - person_bbox[0]), float(person_bbox[3] - person_bbox[1]), 1.0)
-        for obs in self.obstacles.values():
-            if obs.is_moving:
-                continue
-            if obs.category not in ("vehicle", "static_furniture"):
-                continue
-            if obs.overlap_fraction_with_bbox(person_bbox) >= 0.12 or obs.contains_point(
-                pcx, pcy, pad_px=0.25 * p_scale
-            ):
-                return obs
+    def find_static_occluder(
+        self,
+        person_bbox: np.ndarray,
+        velocity_xy: tuple[float, float] | None = None,
+        categories: tuple[str, ...] = ("vehicle", "static_furniture"),
+    ) -> TrackedObstacle | None:
+        """
+        Find an overlapping, adjacent, or forward-projected STATIC obstacle (e.g. parked
+        vehicle or table/desk) matching `categories`.
+        """
+        pbb = _sanitize_bbox_xyxy(person_bbox)
+        if pbb is None:
+            return None
+        allowed_cats = {str(c).strip().lower() for c in categories}
+        if not allowed_cats:
+            return None
+
+        pcx = 0.5 * float(pbb[0] + pbb[2])
+        pcy = 0.5 * float(pbb[1] + pbb[3])
+        p_scale = max(float(pbb[2] - pbb[0]), float(pbb[3] - pbb[1]), 1.0)
+
+        static_candidates = [
+            obs
+            for obs in self.obstacles.values()
+            if not obs.is_moving and obs.category.lower() in allowed_cats
+        ]
+        if not static_candidates:
+            return None
+
+        best_direct: TrackedObstacle | None = None
+        best_direct_score = -1.0
+        for obs in static_candidates:
+            overlap = obs.overlap_fraction_with_bbox(pbb)
+            if overlap >= 0.12 or obs.contains_point(pcx, pcy, pad_px=0.35 * p_scale):
+                if overlap > best_direct_score:
+                    best_direct_score = overlap
+                    best_direct = obs
+        if best_direct is not None:
+            return best_direct
+
+        if velocity_xy is not None:
+            vx, vy = float(velocity_xy[0]), float(velocity_xy[1])
+            if np.isfinite(vx) and np.isfinite(vy):
+                for dt in (0.12, 0.25):
+                    proj_x = pcx + vx * dt
+                    proj_y = pcy + vy * dt
+                    for obs in static_candidates:
+                        if obs.contains_point(proj_x, proj_y, pad_px=0.25 * p_scale):
+                            return obs
         return None
 
     def is_active_two_wheeler_rider(
@@ -567,21 +890,36 @@ class HeavySceneGuard:
         person_bbox: np.ndarray,
         torso_angle_rad: float,
         is_horizontal: bool,
+        height_ratio: float = 1.0,
     ) -> bool:
         """
         Hanoi traffic guard: suppress false positives on people normally riding a moving
-        motorcycle/scooter/bicycle, while STILL detecting motorbike accidents where the
-        rider collapses horizontally (`is_horizontal` or `torso_angle >= 0.95 rad`).
+        motorcycle/scooter/bicycle, while immediately releasing as soon as the rider
+        collapses horizontally (`is_horizontal`), leans past `0.72 rad` (~41 deg), drops
+        vertical height (`height_ratio <= 0.72`), or the two-wheeler stops (`not is_moving`).
         """
-        if is_horizontal or torso_angle_rad >= 0.95:
+        pbb = _sanitize_bbox_xyxy(person_bbox)
+        if pbb is None:
+            return False
+        try:
+            ta = float(torso_angle_rad)
+        except (TypeError, ValueError):
+            return False
+        if is_horizontal or not math.isfinite(ta) or ta >= 0.72:
+            return False
+        try:
+            hr = float(height_ratio)
+        except (TypeError, ValueError):
+            hr = 1.0
+        if math.isfinite(hr) and hr <= 0.72:
             return False
         for obs in self.obstacles.values():
             if obs.category != "two_wheeler":
                 continue
             if not obs.is_moving:
                 continue
-            if obs.overlap_fraction_with_bbox(person_bbox) >= 0.18 or _bbox_iou(
-                person_bbox, obs.bbox_xyxy
+            if obs.overlap_fraction_with_bbox(pbb) >= 0.18 or _bbox_iou(
+                pbb, obs.bbox_xyxy
             ) >= 0.15:
                 return True
         return False
@@ -589,6 +927,8 @@ class HeavySceneGuard:
     def is_in_dynamic_hazard(self, pt_xy: tuple[float, float]) -> str | None:
         """Check if point falls inside a debounced (`seen_count >= 2`) YOLOE open-manhole/pit mask."""
         px, py = float(pt_xy[0]), float(pt_xy[1])
+        if not (math.isfinite(px) and math.isfinite(py)):
+            return None
         for obs in self.obstacles.values():
             if obs.category == "hazard" and obs.seen_count >= 2:
                 if obs.contains_point(px, py, pad_px=0.20 * obs.scale_px):
@@ -614,12 +954,19 @@ def filter_outdoor_clutter_detections(
     Remove outdoor false-person hallucinations (tiny distant noise, ignore ROI zones,
     animals misdetected as person, and anatomically degenerate tree/sign phantoms).
     """
-    if len(track_ids) == 0:
-        return track_ids, bboxes_xyxy, keypoints_batch
+    n_det = min(len(track_ids), len(bboxes_xyxy), len(keypoints_batch))
+    if n_det == 0:
+        return track_ids[:0], bboxes_xyxy[:0], keypoints_batch[:0]
 
-    keep = np.ones(len(track_ids), dtype=bool)
-    for i in range(len(track_ids)):
+    track_ids = track_ids[:n_det]
+    bboxes_xyxy = bboxes_xyxy[:n_det]
+    keypoints_batch = keypoints_batch[:n_det]
+    keep = np.ones(n_det, dtype=bool)
+    for i in range(n_det):
         bb = bboxes_xyxy[i]
+        if len(bb) < 4 or not np.all(np.isfinite(bb[:4])):
+            keep[i] = False
+            continue
         w = max(float(bb[2] - bb[0]), 0.0)
         h = max(float(bb[3] - bb[1]), 0.0)
         if max(w, h) < float(min_person_height_px):
@@ -629,9 +976,17 @@ def filter_outdoor_clutter_detections(
             keep[i] = False
             continue
         # Reject detections overlapping strongly with a detected animal (dog/cat) when kpt quality is weak
+        kpts = keypoints_batch[i]
+        k_valid = (
+            np.isfinite(kpts[:, 0])
+            & np.isfinite(kpts[:, 1])
+            & np.isfinite(kpts[:, 2])
+            & (kpts[:, 2] >= min_kpt_conf)
+            & (kpts[:, 0] > 0)
+            & (kpts[:, 1] > 0)
+        )
         if scene_guard is not None:
-            kpts = keypoints_batch[i]
-            valid_c = kpts[(kpts[:, 2] >= min_kpt_conf) & (kpts[:, 0] > 0) & (kpts[:, 1] > 0), 2]
+            valid_c = kpts[k_valid, 2]
             mean_c = float(valid_c.mean()) if len(valid_c) > 0 else 0.0
             for obs in scene_guard.obstacles.values():
                 if obs.category == "animal" and _bbox_iou(bb, obs.bbox_xyxy) >= 0.45 and mean_c < 0.65:
@@ -639,13 +994,11 @@ def filter_outdoor_clutter_detections(
                     break
             if not keep[i]:
                 continue
-        # Degenerate skeleton phantom check (all valid joints collapsed to <3px span)
-        kpts = keypoints_batch[i]
-        v = (kpts[:, 2] >= min_kpt_conf) & (kpts[:, 0] > 0) & (kpts[:, 1] > 0)
-        if int(v.sum()) >= 2:
+        # Degenerate skeleton phantom check (all valid joints collapsed to <4px span)
+        if int(k_valid.sum()) >= 2:
             span = max(
-                float(kpts[v, 0].max() - kpts[v, 0].min()),
-                float(kpts[v, 1].max() - kpts[v, 1].min()),
+                float(kpts[k_valid, 0].max() - kpts[k_valid, 0].min()),
+                float(kpts[k_valid, 1].max() - kpts[k_valid, 1].min()),
             )
             if span < 4.0:
                 keep[i] = False
@@ -667,27 +1020,74 @@ class PreEventFrameBuffer:
     """
 
     def __init__(self, max_seconds: float = 3.5, sample_hz: float = 5.0) -> None:
-        self.max_seconds = max(0.5, float(max_seconds))
-        self.min_dt = 1.0 / max(float(sample_hz), 1.0)
+        raw_max_s = float(max_seconds)
+        raw_hz = float(sample_hz)
+        self.max_seconds = max(0.5, raw_max_s) if math.isfinite(raw_max_s) else 3.5
+        eff_hz = max(1.0, raw_hz) if math.isfinite(raw_hz) else 5.0
+        self.min_dt = 1.0 / eff_hz
         self._buf: deque[tuple[float, np.ndarray]] = deque(
-            maxlen=max(4, int(round(self.max_seconds * sample_hz)) + 4)
+            maxlen=max(4, int(round(self.max_seconds * eff_hz)) + 4)
         )
         self._last_saved_mono: float = -1e9
 
     def record(self, frame: np.ndarray, now_mono: float) -> None:
-        if frame is None or frame.size == 0:
+        if frame is None or frame.size == 0 or not math.isfinite(float(now_mono)):
             return
-        if (now_mono - self._last_saved_mono) >= self.min_dt or not self._buf:
-            self._buf.append((float(now_mono), frame.copy()))
-            self._last_saved_mono = float(now_mono)
-        while len(self._buf) > 2 and (now_mono - self._buf[0][0]) > self.max_seconds:
+        t_mono = float(now_mono)
+        if self._buf and t_mono < self._last_saved_mono:
+            # Clock rollback (e.g., stream restart/seek): reset buffer so recording never freezes
+            self._buf.clear()
+            self._last_saved_mono = -1e9
+        if (t_mono - self._last_saved_mono) >= self.min_dt or not self._buf:
+            self._buf.append((t_mono, frame.copy()))
+            self._last_saved_mono = t_mono
+        while len(self._buf) > 2 and (t_mono - self._buf[0][0]) > self.max_seconds:
             self._buf.popleft()
 
     def get_frame_near(self, target_mono: float) -> np.ndarray | None:
         if not self._buf:
             return None
-        best_frame = min(self._buf, key=lambda item: abs(item[0] - float(target_mono)))[1]
+        t_target = float(target_mono)
+        if not math.isfinite(t_target):
+            return self._buf[-1][1].copy()
+        best_frame = min(self._buf, key=lambda item: abs(item[0] - t_target))[1]
         return best_frame.copy()
+
+    @staticmethod
+    def _ensure_bgr_uint8(img: np.ndarray) -> np.ndarray:
+        arr = np.asarray(img)
+        if arr.ndim == 2:
+            arr = cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR)
+        elif arr.ndim == 3 and arr.shape[2] == 4:
+            arr = arr[:, :, :3].copy()
+        elif arr.ndim == 3 and arr.shape[2] == 1:
+            arr = cv2.cvtColor(arr[:, :, 0], cv2.COLOR_GRAY2BGR)
+        if arr.dtype != np.uint8:
+            arr = np.clip(arr, 0, 255).astype(np.uint8)
+        return arr
+
+    @staticmethod
+    def _fit_header_text(
+        text: str, max_px: int, font: int, font_scale: float, thickness: int
+    ) -> str:
+        if max_px <= 0 or not text:
+            return ""
+        (tw, _), _ = cv2.getTextSize(text, font, font_scale, thickness)
+        if tw <= max_px:
+            return text
+        ellipsis = "..."
+        (ew, _), _ = cv2.getTextSize(ellipsis, font, font_scale, thickness)
+        if ew >= max_px:
+            return ""
+        lo, hi = 0, len(text)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            (w_t, _), _ = cv2.getTextSize(text[:mid] + ellipsis, font, font_scale, thickness)
+            if w_t <= max_px:
+                lo = mid
+            else:
+                hi = mid - 1
+        return text[:lo] + ellipsis
 
     def compose_rescue_snapshot(
         self,
@@ -703,69 +1103,111 @@ class PreEventFrameBuffer:
           LEFT:  Pre-event frame right before/during plunge (with red bbox & downward arrow)
           RIGHT: Current frame with pulsing red crosshair marking the exact vanish location
         """
-        right = current_frame.copy()
+        if current_frame is None or current_frame.size == 0 or current_frame.ndim < 2:
+            return np.zeros((36, 4, 3), dtype=np.uint8)
+        right = self._ensure_bgr_uint8(current_frame.copy())
         h, w = right.shape[:2]
+        if h == 0 or w == 0:
+            return np.zeros((36, 4, 3), dtype=np.uint8)
+
+        scale = (
+            1.0
+            if (w <= 1280 and h <= 720)
+            else float(np.clip(min(w / 1280.0, h / 720.0), 1.0, 2.5))
+        )
 
         left = (
             self.get_frame_near(pre_fall_mono)
             if pre_fall_mono is not None
             else (self._buf[0][1].copy() if self._buf else right.copy())
         )
-        if left is None:
+        if left is None or left.size == 0 or left.ndim < 2:
             left = right.copy()
+        else:
+            left = self._ensure_bgr_uint8(left)
         if left.shape[:2] != (h, w):
             left = cv2.resize(left, (w, h))
 
         # Annotate LEFT panel (before disappearance): bbox + side plunge arrow keeping skeleton unobstructed
-        if pre_fall_bbox is not None and len(pre_fall_bbox) >= 4:
-            x1, y1, x2, y2 = [int(round(float(v))) for v in pre_fall_bbox[:4]]
+        bb_clean = _sanitize_bbox_xyxy(pre_fall_bbox)
+        if bb_clean is not None:
+            x1, y1, x2, y2 = [int(round(float(v))) for v in bb_clean]
             x1, x2 = max(0, min(w - 1, x1)), max(0, min(w - 1, x2))
             y1, y2 = max(0, min(h - 1, y1)), max(0, min(h - 1, y2))
-            cv2.rectangle(left, (x1, y1), (x2, y2), (0, 140, 255), 3, cv2.LINE_AA)
-            arrow_x = (x2 + 16) if (x2 + 24 < w) else max(8, x1 - 16)
+            box_thick = max(2, int(round(3 * scale)))
+            cv2.rectangle(left, (x1, y1), (x2, y2), (0, 140, 255), box_thick, cv2.LINE_AA)
+            arrow_off = int(round(16 * scale))
+            arrow_pad = int(round(24 * scale))
+            arrow_x = (x2 + arrow_off) if (x2 + arrow_pad < w) else max(4, x1 - arrow_off)
+            arrow_x = max(0, min(w - 1, arrow_x))
             cv2.arrowedLine(
                 left,
-                (arrow_x, max(4, y1 + 8)),
-                (arrow_x, min(h - 6, y2 + 18)),
+                (arrow_x, max(4, min(h - 1, y1 + int(round(8 * scale))))),
+                (arrow_x, max(4, min(h - 6, y2 + int(round(18 * scale))))),
                 (0, 60, 255),
-                3,
+                box_thick,
                 tipLength=0.28,
             )
 
         # Annotate RIGHT panel (exact vanish location crosshair)
-        if vanish_pt_xy is not None:
+        if (
+            vanish_pt_xy is not None
+            and len(vanish_pt_xy) >= 2
+            and math.isfinite(float(vanish_pt_xy[0]))
+            and math.isfinite(float(vanish_pt_xy[1]))
+        ):
             vx = max(0, min(w - 1, int(round(float(vanish_pt_xy[0])))))
             vy = max(0, min(h - 1, int(round(float(vanish_pt_xy[1])))))
-            cv2.circle(right, (vx, vy), 26, (25, 25, 245), 3, cv2.LINE_AA)
-            cv2.circle(right, (vx, vy), 8, (25, 25, 245), -1, cv2.LINE_AA)
-            cv2.line(right, (max(0, vx - 36), vy), (min(w - 1, vx + 36), vy), (255, 255, 255), 2)
-            cv2.line(right, (vx, max(0, vy - 36)), (vx, min(h - 1, vy + 36)), (255, 255, 255), 2)
+            outer_r = min(max(6, int(round(26 * scale))), max(6, min(w, h) // 4))
+            inner_r = max(2, int(round(8 * scale * (outer_r / max(26.0 * scale, 1.0)))))
+            cross_len = min(max(8, int(round(36 * scale))), max(8, min(w, h) // 3))
+            c_thick = max(2, int(round(3 * scale)))
+            l_thick = max(1, int(round(2 * scale)))
+            cv2.circle(right, (vx, vy), outer_r, (25, 25, 245), c_thick, cv2.LINE_AA)
+            cv2.circle(right, (vx, vy), inner_r, (25, 25, 245), -1, cv2.LINE_AA)
+            cv2.line(right, (max(0, vx - cross_len), vy), (min(w - 1, vx + cross_len), vy), (255, 255, 255), l_thick)
+            cv2.line(right, (vx, max(0, vy - cross_len)), (vx, min(h - 1, vy + cross_len)), (255, 255, 255), l_thick)
 
-        # Prepend dedicated 36px header strips ABOVE both panels so ZERO camera/HUD pixels are covered
-        header_h = 36
+        # Prepend dedicated header strips ABOVE both panels (exact 36px / 4px on <= 1280x720)
+        header_h = int(round(36 * scale))
+        divider_w = int(round(4 * scale))
         left_hdr = np.full((header_h, w, 3), (0, 110, 210), dtype=np.uint8)
         right_hdr = np.full((header_h, w, 3), (20, 20, 210), dtype=np.uint8)
-        cv2.putText(
-            left_hdr,
-            f"BEFORE / ONSET (ID #{person_id})",
-            (12, 24),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.62,
-            (255, 255, 255),
-            2,
-            cv2.LINE_AA,
+        hdr_pad_x = max(4, int(round(12 * scale)))
+        hdr_font = cv2.FONT_HERSHEY_SIMPLEX
+        hdr_scale = (0.44 if w < 320 else 0.62) * scale
+        hdr_thick = max(1, int(round((1 if w < 320 else 2) * scale)))
+        hdr_y = int(round(24 * scale))
+        max_hdr_px = max(0, w - 2 * hdr_pad_x)
+        left_txt = self._fit_header_text(
+            f"BEFORE / ONSET (ID #{person_id})", max_hdr_px, hdr_font, hdr_scale, hdr_thick
         )
-        cv2.putText(
-            right_hdr,
-            f"NOW: {event_title} (LOCATION MARKED)",
-            (12, 24),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.62,
-            (255, 255, 255),
-            2,
-            cv2.LINE_AA,
+        right_txt = self._fit_header_text(
+            f"NOW: {event_title} (LOCATION MARKED)", max_hdr_px, hdr_font, hdr_scale, hdr_thick
         )
+        if left_txt:
+            cv2.putText(
+                left_hdr,
+                left_txt,
+                (hdr_pad_x, hdr_y),
+                hdr_font,
+                hdr_scale,
+                (255, 255, 255),
+                hdr_thick,
+                cv2.LINE_AA,
+            )
+        if right_txt:
+            cv2.putText(
+                right_hdr,
+                right_txt,
+                (hdr_pad_x, hdr_y),
+                hdr_font,
+                hdr_scale,
+                (255, 255, 255),
+                hdr_thick,
+                cv2.LINE_AA,
+            )
         left_full = np.vstack([left_hdr, left])
         right_full = np.vstack([right_hdr, right])
-        divider = np.full((h + header_h, 4, 3), 255, dtype=np.uint8)
+        divider = np.full((h + header_h, divider_w, 3), 255, dtype=np.uint8)
         return np.hstack([left_full, divider, right_full])

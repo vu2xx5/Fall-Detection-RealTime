@@ -88,8 +88,12 @@ def _resolve_amp_dtype(device: torch.device, use_amp: bool) -> torch.dtype | Non
 def _atomic_torch_save(payload: dict[str, Any], target_path: Path) -> None:
     target_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = target_path.with_suffix(target_path.suffix + ".tmp")
-    torch.save(payload, str(tmp_path))
-    os.replace(str(tmp_path), str(target_path))
+    try:
+        torch.save(payload, str(tmp_path))
+        os.replace(str(tmp_path), str(target_path))
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 @torch.inference_mode()
@@ -104,7 +108,8 @@ def predict_logits(model: nn.Module, loader: DataLoader, device: torch.device) -
 
 
 def sigmoid_np(logits: np.ndarray, temperature: float = 1.0) -> np.ndarray:
-    scaled = np.clip(np.asarray(logits, dtype=np.float64) / max(float(temperature), 1e-4), -40.0, 40.0)
+    raw = np.nan_to_num(np.asarray(logits, dtype=np.float64), nan=0.0, posinf=40.0, neginf=-40.0)
+    scaled = np.clip(raw / max(float(temperature), 1e-4), -40.0, 40.0)
     return (1.0 / (1.0 + np.exp(-scaled))).astype(np.float32)
 
 
@@ -116,7 +121,7 @@ def compute_metrics_dict(
 ) -> dict[str, Any]:
     """Compute comprehensive window-level, confusion-matrix, and video-event metrics."""
     y_arr = np.asarray(y, dtype=np.int64).reshape(-1)
-    p_arr = np.asarray(probs, dtype=np.float32).reshape(-1)
+    p_arr = np.nan_to_num(np.asarray(probs, dtype=np.float32).reshape(-1), nan=0.0, posinf=1.0, neginf=0.0)
     pred = (p_arr >= float(threshold)).astype(np.int64)
 
     has_both = len(np.unique(y_arr)) > 1
@@ -194,6 +199,18 @@ def evaluate_detailed(
     return report
 
 
+def _extract_positive_segments(labels: np.ndarray) -> list[tuple[int, int]]:
+    """Extract contiguous [start, end] (inclusive) positive fall label segments."""
+    arr = (np.asarray(labels, dtype=np.int64).reshape(-1) > 0).astype(np.int8)
+    if arr.size == 0 or not np.any(arr):
+        return []
+    padded = np.pad(arr, (1, 1), mode="constant", constant_values=0)
+    diffs = np.diff(padded)
+    starts = np.nonzero(diffs == 1)[0]
+    ends = np.nonzero(diffs == -1)[0] - 1
+    return [(int(s), int(e)) for s, e in zip(starts, ends)]
+
+
 def evaluate_ood_with_anti_adl(
     ood_videos: list[dict[str, Any]],
     classifier: Any,
@@ -201,39 +218,56 @@ def evaluate_ood_with_anti_adl(
     pose_cfg: PoseTrackingConfig | None = None,
     bilstm_cfg: BiLSTMConfig | None = None,
     anti_adl_cfg: AntiADLConfig | None = None,
+    tolerance_frames: int = 60,
 ) -> dict[str, Any]:
     """
     Quantitatively evaluate End-to-End (Model + 3-Stage Anti-ADL Filter) on full OOD videos
     (e.g. all 30 SAFER Non-Lab videos) using `MultiPersonFallTracker`.
+
+    Supports multi-trial fall videos (e.g., 14-16 fall trials inside one 10-15 minute file)
+    by matching each triggered alert frame against actual contiguous ground-truth fall
+    segments (`labels == 1`) within `±tolerance_frames`.
     """
     p_cfg = pose_cfg or PoseTrackingConfig()
     b_cfg = bilstm_cfg or BiLSTMConfig()
     a_cfg = anti_adl_cfg or AntiADLConfig()
+    tol = max(0, int(tolerance_frames))
+    eff_fps = float(fps) if (fps is not None and np.isfinite(fps) and float(fps) > 0.0) else 30.0
 
     fall_videos_total = 0
     fall_videos_detected = 0
     adl_videos_total = 0
     adl_videos_false_alarm = 0
-    total_false_alerts_on_adl_segments = 0
+    total_fall_segments = 0
+    total_matched_segments = 0
+    total_true_fall_alerts = 0
+    total_spurious_alerts = 0
     per_video: list[dict[str, Any]] = []
 
     for vid in ood_videos:
         tracker = MultiPersonFallTracker(classifier, p_cfg, b_cfg, a_cfg)
         kpts_seq = vid["keypoints"]  # (T, 17, 3)
-        labels = vid["labels"]       # (T,)
+        labels = np.asarray(vid["labels"], dtype=np.int64).reshape(-1)  # (T,)
         has_fall = bool(vid["has_fall"])
 
         triggered_frames: list[int] = []
         for f_idx in range(len(kpts_seq)):
-            kpts = kpts_seq[f_idx]
-            valid = (kpts[:, 2] >= p_cfg.min_keypoint_conf) & (kpts[:, 0] > 0) & (kpts[:, 1] > 0)
+            kpts = np.asarray(kpts_seq[f_idx], dtype=np.float32)
+            valid = (
+                (kpts[:, 2] >= p_cfg.min_keypoint_conf)
+                & (kpts[:, 0] > 0)
+                & (kpts[:, 1] > 0)
+                & np.isfinite(kpts[:, 0])
+                & np.isfinite(kpts[:, 1])
+                & np.isfinite(kpts[:, 2])
+            )
             if np.any(valid):
                 x1, y1 = float(kpts[valid, 0].min()) - 8.0, float(kpts[valid, 1].min()) - 8.0
                 x2, y2 = float(kpts[valid, 0].max()) + 8.0, float(kpts[valid, 1].max()) + 8.0
             else:
                 x1, y1, x2, y2 = 0.0, 0.0, 1.0, 1.0
             bbox = np.array([[x1, y1, x2, y2]], dtype=np.float32)
-            t_sec = (f_idx + 1) / float(fps)
+            t_sec = (f_idx + 1) / eff_fps
             _, events = tracker.process_detections(
                 track_ids=np.array([1], dtype=np.int64),
                 bboxes_xyxy=bbox,
@@ -244,22 +278,47 @@ def evaluate_ood_with_anti_adl(
             if events:
                 triggered_frames.append(f_idx)
 
+        n_frames = len(labels)
+        fall_segments = _extract_positive_segments(labels) if has_fall else []
+        vid_true_alerts = 0
+        vid_spurious_frames: list[int] = []
+
         if has_fall:
             fall_videos_total += 1
-            # Count true hit if alert fires during or within 3s (90 frames) after annotated fall
-            fall_indices = np.nonzero(labels > 0)[0]
-            f_min = max(0, int(fall_indices.min()) - 30)
-            f_max = min(len(labels) - 1, int(fall_indices.max()) + 90)
-            hit = any(f_min <= tf <= f_max for tf in triggered_frames)
-            if hit:
+            total_fall_segments += len(fall_segments)
+
+            for tf in triggered_frames:
+                win_lo = max(0, int(tf) - tol)
+                win_hi = min(n_frames - 1, int(tf) + tol)
+                is_true_alert = (
+                    n_frames > 0
+                    and win_lo <= win_hi
+                    and bool(np.any(labels[win_lo : win_hi + 1] > 0))
+                )
+                if is_true_alert:
+                    vid_true_alerts += 1
+                else:
+                    vid_spurious_frames.append(int(tf))
+
+            matched_seg_indices = {
+                seg_idx
+                for seg_idx, (seg_s, seg_e) in enumerate(fall_segments)
+                if any((seg_s - tol) <= tf <= (seg_e + tol) for tf in triggered_frames)
+            }
+            vid_matched_segments = len(matched_seg_indices)
+            total_matched_segments += vid_matched_segments
+            if vid_matched_segments > 0 or vid_true_alerts > 0:
                 fall_videos_detected += 1
-            spurious = sum(1 for tf in triggered_frames if not (f_min <= tf <= f_max))
-            total_false_alerts_on_adl_segments += spurious
         else:
             adl_videos_total += 1
+            vid_matched_segments = 0
+            vid_spurious_frames = [int(tf) for tf in triggered_frames]
             if triggered_frames:
                 adl_videos_false_alarm += 1
-                total_false_alerts_on_adl_segments += len(triggered_frames)
+
+        vid_spurious_alerts = len(vid_spurious_frames)
+        total_true_fall_alerts += vid_true_alerts
+        total_spurious_alerts += vid_spurious_alerts
 
         per_video.append(
             {
@@ -267,14 +326,29 @@ def evaluate_ood_with_anti_adl(
                 "has_fall": has_fall,
                 "alerts": len(triggered_frames),
                 "alert_frames": triggered_frames,
+                "fall_segments_total": len(fall_segments),
+                "matched_fall_segments": vid_matched_segments,
+                "fall_segment_recall": (
+                    float(vid_matched_segments / len(fall_segments))
+                    if fall_segments
+                    else None
+                ),
+                "true_fall_alerts": vid_true_alerts,
+                "spurious_alerts": vid_spurious_alerts,
+                "spurious_alert_frames": vid_spurious_frames,
             }
         )
 
-    tp_events = fall_videos_detected
-    fp_events = total_false_alerts_on_adl_segments
+    tp_events = total_true_fall_alerts
+    fp_events = total_spurious_alerts
     event_recall = float(fall_videos_detected / max(fall_videos_total, 1)) if fall_videos_total else float("nan")
-    event_precision = float(tp_events / max(tp_events + fp_events, 1)) if (tp_events + fp_events) else 1.0
+    event_precision = float(tp_events / (tp_events + fp_events)) if (tp_events + fp_events) > 0 else 1.0
     adl_fa_rate = float(adl_videos_false_alarm / max(adl_videos_total, 1)) if adl_videos_total else 0.0
+    fall_segment_recall = (
+        float(total_matched_segments / total_fall_segments)
+        if total_fall_segments > 0
+        else float("nan")
+    )
 
     return {
         "videos_total": len(ood_videos),
@@ -284,8 +358,16 @@ def evaluate_ood_with_anti_adl(
         "adl_videos_false_alarm": adl_videos_false_alarm,
         "event_recall": event_recall,
         "event_precision": event_precision,
+        "ood_video_fall_recall": event_recall,
         "adl_video_false_alarm_rate": adl_fa_rate,
+        "ood_adl_false_alarm_rate": adl_fa_rate,
+        "fall_segments_total": total_fall_segments,
+        "matched_fall_segments": total_matched_segments,
+        "fall_segment_recall": fall_segment_recall,
+        "true_fall_alerts": total_true_fall_alerts,
+        "true_fall_alerts_total": total_true_fall_alerts,
         "spurious_alerts_total": fp_events,
+        "tolerance_frames": tol,
         "per_video": per_video,
     }
 
@@ -617,6 +699,8 @@ def run_multiseed_experiment(
       5. Save both `<prefix>_best.pt` (single best) & `<prefix>_ensemble.pt`.
     """
     eff_cfg = auto_tune_config_for_gpu(cfg) if cfg.auto_tune_hardware else cfg
+    if not eff_cfg.seeds:
+        raise ValueError("TrainConfig.seeds cannot be empty.")
     dev = device if isinstance(device, torch.device) else resolve_device(device)
     out_dir = Path(save_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -678,18 +762,33 @@ def run_multiseed_experiment(
         if seed_cache_file is not None and seed_cache_file.is_file():
             try:
                 cached = torch.load(str(seed_cache_file), map_location="cpu", weights_only=False)
-                cached_test = cached.get("test_probs")
-                cached_ood = cached.get("ood_probs")
-                valid_test = cached_test is not None and len(cached_test) == len(y_test)
-                valid_ood = (ood_raw is None) or (cached_ood is not None and len(cached_ood) == len(ood_y))
-                if valid_test and valid_ood and cached.get("model_type") == eff_cfg.model_name:
-                    res = cached
-                    if verbose:
-                        tm = res["test_eval"]["overall"]
-                        print(
-                            f"✓ [RESUME {eff_cfg.model_name}|seed={seed}] Loaded from {seed_cache_file.name} | "
-                            f"TEST PR-AUC={tm['pr_auc']:.4f} Prec={tm['precision']*100:.2f}% FP={tm['fp']}"
-                        )
+                if isinstance(cached, dict):
+                    cached_test = cached.get("test_probs")
+                    cached_ood = cached.get("ood_probs")
+                    has_ood = ood_raw is not None and ood_y is not None and ood_groups is not None
+                    valid_test = (
+                        cached_test is not None
+                        and len(cached_test) == len(y_test)
+                        and "state_dict" in cached
+                        and "mean" in cached
+                        and "std" in cached
+                    )
+                    valid_ood = (not has_ood) or (cached_ood is not None and len(cached_ood) == len(ood_y))
+                    if (
+                        valid_test
+                        and valid_ood
+                        and cached.get("model_type") == eff_cfg.model_name
+                        and int(cached.get("seed", -1)) == int(seed)
+                    ):
+                        res = cached
+                        if verbose:
+                            tm = res["test_eval"]["overall"]
+                            ap_v = tm.get("pr_auc")
+                            ap_s = f"{float(ap_v):.4f}" if ap_v is not None and np.isfinite(ap_v) else "nan"
+                            print(
+                                f"✓ [RESUME {eff_cfg.model_name}|seed={seed}] Loaded from {seed_cache_file.name} | "
+                                f"TEST PR-AUC={ap_s} Prec={tm['precision']*100:.2f}% FP={tm['fp']}"
+                            )
             except Exception as exc:
                 if verbose:
                     print(f"[RESUME WARN] Ignoring unreadable cache {seed_cache_file}: {exc}")
@@ -790,7 +889,11 @@ def run_multiseed_experiment(
         ens_ood_metrics = compute_metrics_dict(ood_y, ens_ood_probs, ens_threshold, ood_groups)
 
     # Identify best single seed by Validation PR-AUC
-    best_idx = int(np.argmax([r["val_metrics"]["pr_auc"] for r in seed_results]))
+    val_aps = [
+        float(v) if (v is not None and np.isfinite(v)) else -1.0
+        for v in (r["val_metrics"].get("pr_auc") for r in seed_results)
+    ]
+    best_idx = int(np.argmax(val_aps))
     best_res = seed_results[best_idx]
 
     # Collect top-50 Hard Negative Test FP indices for Explainability error analysis
@@ -954,7 +1057,7 @@ def run_multi_architecture_benchmark(
     out_dir.mkdir(parents=True, exist_ok=True)
     dev = device if isinstance(device, torch.device) else resolve_device(device)
 
-    specs = arch_specs or {
+    specs = arch_specs if arch_specs is not None else {
         "improved_bilstm": {"hidden": 96, "dropout": 0.35},
         "stgcn": {"hidden": 96, "dropout": 0.30, "model_kwargs": {"drop_path": 0.10}},
         "skeleton_transformer": {
@@ -963,6 +1066,8 @@ def run_multi_architecture_benchmark(
             "model_kwargs": {"n_heads": 4, "num_layers": 4, "drop_path": 0.10},
         },
     }
+    if not specs:
+        raise ValueError("arch_specs cannot be empty.")
 
     per_arch_reports: dict[str, dict[str, Any]] = {}
     arch_test_probs: list[np.ndarray] = []
@@ -1005,9 +1110,11 @@ def run_multi_architecture_benchmark(
         per_arch_reports[arch_name] = {k: v for k, v in rep.items() if not str(k).startswith("_")}
         test_idx_ref = rep["_test_idx"]
 
-        val_pr_mean = float(
-            np.mean([r["val_metrics"].get("pr_auc", 0.5) for r in rep["per_seed"]])
-        )
+        val_ap_vals = [
+            float(v) if (v is not None and np.isfinite(v)) else 0.5
+            for v in (r["val_metrics"].get("pr_auc") for r in rep["per_seed"])
+        ]
+        val_pr_mean = float(np.mean(val_ap_vals)) if val_ap_vals else 0.5
         arch_w = max(val_pr_mean, 0.1)
         arch_weights.append(arch_w)
         arch_test_probs.append(rep["_ens_test_probs"])
