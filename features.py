@@ -312,19 +312,20 @@ def extract_frame_sample(
     scale_px = float(max(w_px, h_px))
     aspect = float(raw_52[51])
 
-    xy_norm = raw_52[:51].reshape(17, 3)[:, :2]
+    kpts_xy = kpts_arr[:, :2]
     sh_vis = valid_mask[[5, 6]]
-    torso_pair = _matched_segment_pair(xy_norm, valid_mask, 5, 6, 11, 12)
+    torso_pair = _matched_segment_pair(kpts_xy, valid_mask, 5, 6, 11, 12)
     torso_ok = torso_pair is not None
     if torso_pair is not None:
-        # Use exact 4-point midpoints when all 4 torso joints are visible (matches training),
-        # or matched anatomical side pair (L-sh/L-hip or R-sh/R-hip) under partial occlusion.
-        # Pure diagonal pairs (L-sh + R-hip) are rejected so torso width never fabricates tilt.
-        sh, hp = torso_pair
-        dx = float((sh[0] - hp[0]) * aspect)
-        dy = float(hp[1] - sh[1])
-        torso_angle = float(np.arctan2(abs(dx), dy))
-        torso_dy = dy
+        # Use exact 4-point midpoints when all 4 torso joints are visible, or matched
+        # anatomical side pair (L-sh/L-hip or R-sh/R-hip) under partial occlusion.
+        # Computed in unclipped pixel space (consistent with leg/thigh/shin/head angles)
+        # so flat-on-floor poses with w_px / h_px > 5.0 are never biased upright by aspect clipping.
+        sh_t, hp_t = torso_pair
+        dx_px = abs(float(sh_t[0] - hp_t[0]))
+        dy_px = float(hp_t[1] - sh_t[1])
+        torso_angle = float(np.arctan2(dx_px, dy_px))
+        torso_dy = float(dy_px / h_px)
     else:
         torso_angle = 0.0
         torso_dy = 0.0
@@ -371,7 +372,6 @@ def extract_frame_sample(
     # Lower-body segments: thigh (hip->knee), shin (knee->ankle), and overall leg (hip->ankle)
     # to distinguish standing waist-bends, kneeling (vertical thighs), seated desk-slumps
     # (vertical shins), and sofa/couch recline from flat-on-floor falls.
-    kpts_xy = kpts_arr[:, :2]
     thigh_pair = _matched_segment_pair(kpts_xy, valid_mask, 11, 12, 13, 14)
     if thigh_pair is not None:
         hp_t, kn_t = thigh_pair
@@ -434,6 +434,7 @@ def extract_frame_sample(
         arm_dx = abs(float(wr_m[0] - sh_m[0]))
         if (
             arm_dy >= 0.55 * h_px
+            and arm_dy >= 0.20 * scale_px
             and arm_dx / max(arm_dy, 1.0) < 0.40
             and abs(float(wr_m[1] - an_m[1])) <= 0.18 * h_px
             and torso_dy >= 0.28

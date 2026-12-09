@@ -240,6 +240,9 @@ class TrackedObstacle:
     is_moving: bool = False
     moving_streak: int = 0
     seen_count: int = 1
+    _center_history: deque[tuple[float, float, float]] = field(
+        default_factory=lambda: deque(maxlen=4), repr=False, compare=False
+    )
 
     @property
     def center(self) -> tuple[float, float]:
@@ -466,6 +469,10 @@ class HeavySceneGuard:
         self.device = str(device)
         self.imgsz = int(imgsz)
         self.conf = float(conf)
+        self._last_frame_mono: float | None = None
+        self._last_detect_mono: float | None = None
+        self._est_frame_dt: float = 0.0
+        self._observed_detect_dt: float = 0.0
         self.detect_stride: int = 3
         self.set_detect_stride(detect_stride)
         self.prompts = tuple(prompts)
@@ -503,7 +510,28 @@ class HeavySceneGuard:
         if not math.isfinite(val):
             return self.detect_stride
         self.detect_stride = max(1, int(round(val)))
+        if self._est_frame_dt > 0.0 and self._observed_detect_dt > 0.0:
+            self._observed_detect_dt = min(
+                self._observed_detect_dt, float(self.detect_stride) * self._est_frame_dt
+            )
         return self.detect_stride
+
+    def _effective_obstacle_memory(self) -> float:
+        """
+        Return obstacle retention/matching window in seconds.
+        Matches `self.obstacle_memory_seconds` when called directly in unit tests,
+        and adapts safely upward when `update_from_frame()` observes a low-FPS probe
+        cadence whose inter-detect `dt` exceeds `obstacle_memory_seconds`.
+        """
+        stride_dt = (
+            float(self.detect_stride) * self._est_frame_dt
+            if self._est_frame_dt > 0.0
+            else 0.0
+        )
+        cadence_dt = max(stride_dt, self._observed_detect_dt)
+        if cadence_dt <= 0.0:
+            return self.obstacle_memory_seconds
+        return max(self.obstacle_memory_seconds, min(4.0, cadence_dt * 1.35 + 0.25))
 
     @staticmethod
     def has_outdoor_traffic_or_hazard(obstacles: Iterable[Any] | None) -> bool:
@@ -570,6 +598,19 @@ class HeavySceneGuard:
 
     def update_from_frame(self, frame: np.ndarray, now_mono: float) -> list[TrackedObstacle]:
         """Run scene segmentation/detection every `detect_stride` frames and update obstacle tracks."""
+        if math.isfinite(float(now_mono)):
+            t_now = float(now_mono)
+            if self._last_frame_mono is not None:
+                df = t_now - self._last_frame_mono
+                if df < 0.0:
+                    self._est_frame_dt = 0.0
+                    self._observed_detect_dt = 0.0
+                    self._last_detect_mono = None
+                elif 0.0 < df <= 1.0:
+                    self._est_frame_dt = (
+                        df if self._est_frame_dt <= 0.0 else (0.7 * self._est_frame_dt + 0.3 * df)
+                    )
+            self._last_frame_mono = t_now
         self._frame_counter += 1
         should_run = (
             self._last_detect_frame is None
@@ -577,6 +618,18 @@ class HeavySceneGuard:
         )
         if self._model is not None and should_run:
             self._last_detect_frame = self._frame_counter
+            if math.isfinite(float(now_mono)):
+                t_now = float(now_mono)
+                if self._last_detect_mono is not None:
+                    det_dt = t_now - self._last_detect_mono
+                    if 0.0 < det_dt <= 5.0:
+                        stride_dt = (
+                            float(self.detect_stride) * self._est_frame_dt
+                            if self._est_frame_dt > 0.0
+                            else det_dt
+                        )
+                        self._observed_detect_dt = min(det_dt, max(stride_dt, det_dt))
+                self._last_detect_mono = t_now
             try:
                 dev = getattr(self, "_resolved_device", "cpu")
                 results = self._model.predict(
@@ -644,7 +697,13 @@ class HeavySceneGuard:
         """
         if not math.isfinite(float(now_mono)):
             return list(self.obstacles.values())
-        matched_ids: set[int] = set()
+        t_now = float(now_mono)
+        eff_obs_mem = self._effective_obstacle_memory()
+        non_hazard_match_dt = max(1.0, eff_obs_mem)
+
+        parsed_dets: list[
+            tuple[str, str, np.ndarray, float, np.ndarray | None, float, float, float]
+        ] = []
         for det in detections:
             if not isinstance(det, dict) or "category" not in det or "bbox_xyxy" not in det:
                 continue
@@ -661,33 +720,72 @@ class HeavySceneGuard:
             if not math.isfinite(conf):
                 conf = 0.0
             poly = _sanitize_polygon(det.get("mask_polygon"))
-
             cx = 0.5 * float(bbox[0] + bbox[2])
             cy = 0.5 * float(bbox[1] + bbox[3])
             scale = max(float(bbox[2] - bbox[0]), float(bbox[3] - bbox[1]), 1.0)
+            parsed_dets.append((cat, lbl, bbox, conf, poly, cx, cy, scale))
 
-            best_id: int | None = None
-            best_score = -1.0
+        # Global best-score 1-to-1 pair assignment with velocity-predicted matching for
+        # moving/newly-seen vehicles and two-wheelers so fast targets never lose tracks or
+        # leave stale static ghosts, while adjacent parked cars never steal each other.
+        candidate_pairs: list[tuple[float, int, int]] = []
+        for d_idx, (cat, _lbl, bbox, _conf, _poly, cx, cy, scale) in enumerate(parsed_dets):
+            is_veh = cat in ("vehicle", "two_wheeler")
+            max_dt = self.hazard_memory_seconds if cat == "hazard" else non_hazard_match_dt
             for oid, tr in self.obstacles.items():
-                if oid in matched_ids or tr.category != cat:
+                if tr.category != cat:
                     continue
-                dt = now_mono - tr.last_seen_mono
-                if dt < 0.0 or dt > (self.hazard_memory_seconds if cat == "hazard" else 1.0):
+                dt = t_now - tr.last_seen_mono
+                if dt < 0.0 or dt > max_dt:
                     continue
                 iou = _bbox_iou(bbox, tr.bbox_xyxy)
                 tcx, tcy = tr.center
-                cdist = float(np.hypot(cx - tcx, cy - tcy)) / max(scale, tr.scale_px, 1.0)
-                if iou >= 0.15 or cdist <= 0.55:
-                    score = iou + max(0.0, 0.55 - cdist)
-                    if score > best_score:
-                        best_score = score
-                        best_id = oid
+                denom = max(scale, tr.scale_px, 1.0)
+                cdist_raw = float(np.hypot(cx - tcx, cy - tcy)) / denom
+                if is_veh and (tr.seen_count <= 2 or tr.is_moving or tr.moving_streak >= 1):
+                    if tr.seen_count >= 2:
+                        pred_x = tcx + tr.vx_px_s * dt
+                        pred_y = tcy + tr.vy_px_s * dt
+                        cdist_pred = float(np.hypot(cx - pred_x, cy - pred_y)) / denom
+                        eff_cdist = min(cdist_raw, cdist_pred)
+                    else:
+                        eff_cdist = cdist_raw
+                    scale_ratio = min(scale, tr.scale_px) / denom
+                    gate_cdist = (
+                        min(1.15, max(0.55, 0.45 + 2.5 * dt))
+                        if dt <= 0.45
+                        else 0.60
+                    )
+                    wide_ok = eff_cdist <= gate_cdist and (
+                        cdist_raw <= 0.55 or scale_ratio >= 0.45
+                    )
+                    if iou >= 0.15 or wide_ok:
+                        score = 1.5 * iou + max(0.0, 1.20 - eff_cdist)
+                        candidate_pairs.append((score, d_idx, oid))
+                else:
+                    if iou >= 0.15 or cdist_raw <= 0.55:
+                        score = 1.5 * iou + max(0.0, 0.55 - cdist_raw)
+                        candidate_pairs.append((score, d_idx, oid))
 
+        candidate_pairs.sort(key=lambda item: item[0], reverse=True)
+        matched_det_indices: set[int] = set()
+        matched_ids: set[int] = set()
+        det_to_oid: dict[int, int] = {}
+        for _score, d_idx, oid in candidate_pairs:
+            if d_idx in matched_det_indices or oid in matched_ids:
+                continue
+            matched_det_indices.add(d_idx)
+            matched_ids.add(oid)
+            det_to_oid[d_idx] = oid
+
+        for d_idx, (cat, lbl, bbox, conf, poly, cx, cy, scale) in enumerate(parsed_dets):
+            best_id = det_to_oid.get(d_idx)
             if best_id is not None:
-                matched_ids.add(best_id)
                 tr = self.obstacles[best_id]
-                dt = max(now_mono - tr.last_seen_mono, 1e-3)
+                dt = max(t_now - tr.last_seen_mono, 1e-3)
                 tcx, tcy = tr.center
+                if not tr._center_history:
+                    tr._center_history.append((tr.last_seen_mono, tcx, tcy))
                 vx = (cx - tcx) / dt
                 vy = (cy - tcy) / dt
                 tr.vx_px_s = 0.6 * vx + 0.4 * tr.vx_px_s
@@ -696,33 +794,52 @@ class HeavySceneGuard:
                 tr.bbox_xyxy = bbox
                 tr.confidence = conf
                 tr.mask_polygon = poly
-                tr.last_seen_mono = now_mono
+                tr.last_seen_mono = t_now
                 tr.seen_count += 1
+                tr._center_history.append((t_now, cx, cy))
                 if cat in ("vehicle", "two_wheeler"):
-                    norm_speed = tr.speed_px_s / max(tr.scale_px, 20.0)
-                    if norm_speed >= 0.22:
+                    scale_denom = max(tr.scale_px, 20.0)
+                    norm_speed = tr.speed_px_s / scale_denom
+                    inst_norm_speed = float(np.hypot(vx, vy)) / scale_denom
+                    sustained_motion = (norm_speed >= 0.22) and (inst_norm_speed >= 0.15)
+                    if len(tr._center_history) >= 3:
+                        t0, x0, y0 = tr._center_history[0]
+                        net_dt = t_now - t0
+                        if net_dt > 1e-3:
+                            net_norm_speed = (
+                                float(np.hypot(cx - x0, cy - y0)) / net_dt
+                            ) / scale_denom
+                            # Block 1-frame mask-merge + snap-back oscillations around a parked car
+                            sustained_motion = sustained_motion and (net_norm_speed >= 0.18)
+                            if net_norm_speed < 0.15:
+                                tr.vx_px_s *= 0.25
+                                tr.vy_px_s *= 0.25
+                                tr.speed_px_s = float(np.hypot(tr.vx_px_s, tr.vy_px_s))
+                    if sustained_motion:
                         tr.moving_streak += 1
                     else:
                         tr.moving_streak = max(0, tr.moving_streak - 1)
-                    tr.is_moving = (tr.moving_streak >= 2) or (norm_speed >= 0.45)
+                    tr.is_moving = tr.moving_streak >= 2
                 else:
                     tr.is_moving = False
             else:
                 oid = self._next_obs_id
                 self._next_obs_id += 1
                 matched_ids.add(oid)
-                self.obstacles[oid] = TrackedObstacle(
+                new_tr = TrackedObstacle(
                     obs_id=oid,
                     category=cat,
                     label=lbl,
                     bbox_xyxy=bbox,
                     confidence=conf,
-                    last_seen_mono=now_mono,
+                    last_seen_mono=t_now,
                     mask_polygon=poly,
                     is_moving=False,
                 )
+                new_tr._center_history.append((t_now, cx, cy))
+                self.obstacles[oid] = new_tr
 
-        self._prune_expired(now_mono)
+        self._prune_expired(t_now)
         moving_now = [
             TrackedObstacle(
                 obs_id=tr.obs_id,
@@ -743,18 +860,19 @@ class HeavySceneGuard:
             if tr.category == "vehicle" and tr.is_moving
         ]
         if moving_now:
-            self._moving_vehicle_history.append((now_mono, moving_now))
+            self._moving_vehicle_history.append((t_now, moving_now))
         return list(self.obstacles.values())
 
     def _prune_expired(self, now_mono: float) -> None:
         if not math.isfinite(float(now_mono)):
             return
+        eff_obs_mem = self._effective_obstacle_memory()
         expired = [
             oid
             for oid, tr in self.obstacles.items()
             if (now_mono - tr.last_seen_mono) < 0.0
             or (now_mono - tr.last_seen_mono)
-            > (self.hazard_memory_seconds if tr.category == "hazard" else self.obstacle_memory_seconds)
+            > (self.hazard_memory_seconds if tr.category == "hazard" else eff_obs_mem)
         ]
         for oid in expired:
             del self.obstacles[oid]

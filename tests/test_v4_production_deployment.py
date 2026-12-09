@@ -1778,3 +1778,102 @@ def test_high_fps_decimation_exact_clock_no_fps_cap_live_and_display_downscale(
     assert out_live["summary"]["frame_step"] == 1
     assert out_live["summary"]["frames"] == 12
     assert out_live["grabs"] == 0
+
+
+def test_scene_guard_fast_two_wheeler_tracking_parked_car_glitch_and_low_fps_memory() -> None:
+    """
+    Regression tests for HeavySceneGuard tracking, parked-car spike immunity, and low-FPS retention:
+      1. Fast-moving motorcycle/car at 5 Hz (`dt=0.20s`, +64px/step) keeps a single continuous
+         `obs_id`, sets `is_moving=True`, leaves zero static ghosts, and keeps rider protection ON.
+      2. Stationary parked car with a 1-frame mask-merge jump + snap-back (or 1-frame resize that
+         then stops) NEVER flips `is_moving=True` or pollutes `_moving_vehicle_history`.
+      3. Low-FPS (`10 FPS`) `update_from_frame` with `detect_stride=15` (`dt=1.5s > 1.2s`) retains
+         obstacles across probe intervals without expiring, while direct `update_obstacles()` still
+         honors `obstacle_memory_seconds=1.2s` strictly.
+    """
+    # 1. Fast moving motorcycle at 5 Hz (320 px/s, 80x110 px -> cdist = 0.58 > 0.55 on Step 1)
+    guard_fast = HeavySceneGuard(load_model=False, detect_stride=6)
+    t = 10.0
+    for step in range(8):
+        t += 0.20
+        if step == 5:
+            continue  # also survive 1 missed detection (dt=0.40s)
+        x1 = 100.0 + step * 64.0
+        obs = guard_fast.update_obstacles(
+            [
+                {
+                    "category": "two_wheeler",
+                    "label": "motorcycle",
+                    "bbox_xyxy": np.array([x1, 200.0, x1 + 80.0, 310.0], dtype=np.float32),
+                    "confidence": 0.88,
+                }
+            ],
+            t,
+        )
+        assert len(obs) == 1, f"Expected single continuous track at step={step}, got {obs}"
+        assert obs[0].obs_id == 1
+
+    assert obs[0].seen_count == 7
+    assert obs[0].is_moving is True
+    rider_bbox = np.array([x1 + 5.0, 140.0, x1 + 75.0, 290.0], dtype=np.float32)
+    assert guard_fast.is_active_two_wheeler_rider(rider_bbox, torso_angle_rad=0.15, is_horizontal=False) is True
+
+    # 2a. Stationary parked car with 1-frame mask-merge centroid jump + snap-back -> MUST stay static
+    guard_parked = HeavySceneGuard(load_model=False, detect_stride=6)
+    t = 20.0
+    parked_bb = np.array([200.0, 200.0, 500.0, 420.0], dtype=np.float32)
+    merged_bb = np.array([200.0, 200.0, 840.0, 420.0], dtype=np.float32)
+    for _ in range(4):
+        t += 0.20
+        guard_parked.update_obstacles([{"category": "vehicle", "label": "car", "bbox_xyxy": parked_bb}], t)
+    t += 0.20
+    guard_parked.update_obstacles([{"category": "vehicle", "label": "car", "bbox_xyxy": merged_bb}], t)
+    assert all(not o.is_moving for o in guard_parked.obstacles.values())
+    t += 0.20
+    guard_parked.update_obstacles([{"category": "vehicle", "label": "car", "bbox_xyxy": parked_bb}], t)
+    assert all(not o.is_moving for o in guard_parked.obstacles.values())
+    assert len(guard_parked._moving_vehicle_history) == 0
+
+    # 2b. Stationary truck whose mask widens/shifts once then stops -> EMA decay must NOT flip is_moving
+    guard_truck = HeavySceneGuard(load_model=False, detect_stride=6)
+    t = 30.0
+    guard_truck.update_obstacles(
+        [{"category": "vehicle", "label": "truck", "bbox_xyxy": np.array([1257.0, 590.0, 2301.0, 1185.0], np.float32)}],
+        t,
+    )
+    t += 0.20
+    guard_truck.update_obstacles(
+        [{"category": "vehicle", "label": "truck", "bbox_xyxy": np.array([1557.0, 593.0, 2310.0, 1167.0], np.float32)}],
+        t,
+    )
+    t += 0.20
+    guard_truck.update_obstacles(
+        [{"category": "vehicle", "label": "truck", "bbox_xyxy": np.array([1572.0, 594.0, 2322.0, 1156.0], np.float32)}],
+        t,
+    )
+    assert all(not o.is_moving for o in guard_truck.obstacles.values())
+
+    # 3. Low-FPS (10 FPS) update_from_frame probe_stride=15 retains indoor table across 1.5s interval,
+    #    while direct update_obstacles() preserves strict obstacle_memory_seconds=1.2s expiration.
+    guard_lowfps = HeavySceneGuard(load_model=False, detect_stride=15, obstacle_memory_seconds=1.2)
+    guard_lowfps._model = SimpleNamespace(predict=lambda **_kw: [None])
+    guard_lowfps._unpack_ultralytics_result = lambda _res: [
+        {
+            "category": "static_furniture",
+            "label": "table",
+            "bbox_xyxy": np.array([100.0, 200.0, 300.0, 350.0], dtype=np.float32),
+            "confidence": 0.90,
+        }
+    ]
+    dummy = np.zeros((64, 64, 3), dtype=np.uint8)
+    for k in range(20):
+        obs_low = guard_lowfps.update_from_frame(dummy, (k + 1) * 0.1)
+        assert len(obs_low) == 1, f"Lost indoor obstacle at 10 FPS frame={k+1}"
+    assert obs_low[0].obs_id == 1 and obs_low[0].seen_count == 2
+
+    guard_direct = HeavySceneGuard(load_model=False, detect_stride=15, obstacle_memory_seconds=1.2)
+    guard_direct.update_obstacles(
+        [{"category": "static_furniture", "label": "table", "bbox_xyxy": np.array([100.0, 200.0, 300.0, 350.0], np.float32)}],
+        0.1,
+    )
+    assert len(guard_direct.update_obstacles([], 1.5)) == 0

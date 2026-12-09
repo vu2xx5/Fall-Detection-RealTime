@@ -4,7 +4,7 @@
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.1%2B-EE4C2C?logo=pytorch&logoColor=white)](https://pytorch.org/)
 [![YOLO11-Pose](https://img.shields.io/badge/Pose-YOLO11--Pose%20%2B%20ByteTrack-0F766E)](https://docs.ultralytics.com/)
 [![ONNX](https://img.shields.io/badge/Runtime-ONNX%20%7C%20MPS%20%7C%20CUDA-005CED)](docs/V4_BENCHMARK_AND_DEPLOYMENT.md)
-[![Tests](https://img.shields.io/badge/Pytest-602%20Passed-16A34A)](#testing--quality-assurance)
+[![Tests](https://img.shields.io/badge/Pytest-618%20Passed-16A34A)](#testing--quality-assurance)
 
 **Hệ thống Phát hiện Té ngã Đa người và Cảnh báo Thời gian thực (v4 All-in-One)** — End-to-end pipeline chạy mặc định chế độ **All-in-One (`auto`)**, kết hợp **`YOLO11-Pose` + `ByteTrack`**, **108 đặc trưng sinh cơ học**, **2-Stage Adaptive Cascade** (`ST-GCN` fast gate `~3.15 ms` → **Heterogeneous Ensemble 9 models** + **Auto-MPS** khi `≥ 3` người), bộ lọc **Anti-ADL** động học 3 giai đoạn, **Adaptive Scene Guard (`--scene auto`)** (tự thích ứng trong nhà / ngoài đường + `PIT_FALL` / `OCCLUDED_FALL` + Pre-Event Rescue Snapshot) và **cảnh báo Telegram bất đồng bộ**.
 
@@ -258,7 +258,7 @@ python3 benchmark_edge.py --model-profile auto --iters 200 --warmup 20          
 │   ├── V4_BENCHMARK_AND_DEPLOYMENT.md                     # Full v4 benchmark, explainability & All-in-One deployment guide
 │   ├── v4_results/                                        # Benchmark JSONs, per-architecture reports & SHAP/Attention figures
 │   └── KICH_BAN_THUYET_TRINH_VA_GIAI_THICH_IPYNB.md       # Midterm presentation script (v2 archive)
-└── tests/                   # 17 test files: 602 pytest tests + 5 verify_pipeline.py suites
+└── tests/                   # 17 test files: 618 pytest tests + 5 verify_pipeline.py suites
 ```
 
 ---
@@ -280,7 +280,7 @@ python3 benchmark_edge.py --model-profile auto --iters 200 --warmup 20          
 python3 -m pytest -q tests/
 python3 tests/verify_pipeline.py
 ```
-Bộ kiểm thử tự động đạt **`602/602` test `pytest`** và **`5/5` suite `verify_pipeline.py`**: `tests/verify_pipeline.py` chạy kiểm chứng bit-exact feature parity (`0.00e+00`) và end-to-end bằng video pixel thực (rapid fall, đi bộ, nằm xuống chậm…); các bộ kiểm thử chuyên sâu cho v4 và kiểm toán toàn hệ thống nằm trong `tests/test_v4_sota_architectures.py`, `tests/test_outdoor_and_pit_fall.py`, `tests/test_v4_production_deployment.py` (tự bỏ qua các case nặng nếu chưa có `models/v4/`) và `tests/test_full_system_audit_regressions.py`.
+Bộ kiểm thử tự động đạt **`618/618` test `pytest`** và **`5/5` suite `verify_pipeline.py`**: `tests/verify_pipeline.py` chạy kiểm chứng bit-exact feature parity (`0.00e+00`) và end-to-end bằng video pixel thực (rapid fall, đi bộ, nằm xuống chậm…); các bộ kiểm thử chuyên sâu cho v4 và kiểm toán toàn hệ thống nằm trong `tests/test_v4_sota_architectures.py`, `tests/test_outdoor_and_pit_fall.py`, `tests/test_v4_production_deployment.py` (tự bỏ qua các case nặng nếu chưa có `models/v4/`) và `tests/test_full_system_audit_regressions.py`.
 
 ---
 

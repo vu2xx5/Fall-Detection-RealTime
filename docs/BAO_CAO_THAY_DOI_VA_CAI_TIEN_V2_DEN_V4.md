@@ -20,7 +20,7 @@
 8. [Nâng cấp Anti-ADL, Tracking & Động học Tai nạn Đường phố (4 Nhánh Quyết định)](#8-nâng-cấp-anti-adl-tracking--động-học-tai-nạn-đường-phố-4-nhánh-quyết-định)
 9. [Tối ưu Hiệu năng CCTV 60 FPS / 3.4K, Giao diện 4K, Bảo mật & Độ bền 24/7](#9-tối-ưu-hiệu-năng-cctv-60-fps--34k-giao-diện-4k-bảo-mật--độ-bền-247)
 10. [Cập nhật Cấu trúc Thư mục, Công cụ mới & Dọn dẹp Repository](#10-cập-nhật-cấu-trúc-thư-mục-công-cụ-mới--dọn-dẹp-repository)
-11. [Kết quả Kiểm chứng Định lượng & Hệ thống Kiểm thử Tự động (602 Tests)](#11-kết-quả-kiểm-chứng-định-lượng--hệ-thống-kiểm-thử-tự-động-602-tests)
+11. [Kết quả Kiểm chứng Định lượng & Hệ thống Kiểm thử Tự động (618 Tests)](#11-kết-quả-kiểm-chứng-định-lượng--hệ-thống-kiểm-thử-tự-động-618-tests)
 
 ---
 
@@ -42,7 +42,7 @@ flowchart TD
     R1["Chặng 2: Runtime Hardening & Edge/XAI (1b4ec77)<br/>Hardened 3-Stage Anti-ADL · bytetrack_fall.yaml<br/>ONNX/INT8/TensorRT · SHAP & --explain-hud"]
     V3["Chặng 3: Modular v3 Training (02333a3, 02f9cb6)<br/>Gói training/ · Asymmetric Focal + 2-Stage HNM<br/>Domain Augment · Multi-Seed · ffmpeg -an (fix Le2i)"]
     V4M["Chặng 4: v4 SOTA + Outdoor + 9 Datasets (248d128..33bc430)<br/>ST-GCN + Skeleton Transformer + Hetero Ensemble (9 models)<br/>6 datasets mới (gồm CCTV Đà Nẵng) · HeavySceneGuard + PIT/OCCLUDED_FALL<br/>Warmup 8→3 bước · EMA + AMP + Atomic Drive Resume"]
-    V4P["Chặng 5: v4 All-in-One Production (Bản hiện tại)<br/>2-Stage Adaptive Cascade (--model-profile auto) + Auto-MPS<br/>--scene auto + Auto-HD 1920px · Sub-Mode 2C + 3B + Branch 4A Crash<br/>Tối ưu 60→30 FPS (3x) · HUD 4K · Audit Security · 602/602 tests"]
+    V4P["Chặng 5: v4 All-in-One Production (Bản hiện tại)<br/>2-Stage Adaptive Cascade (--model-profile auto) + Auto-MPS<br/>--scene auto + Auto-HD 1920px · Sub-Mode 2C + 3B + Branch 4A Crash<br/>Tối ưu 60→30 FPS (3x) · HUD 4K · Audit Security · 618/618 tests"]
 
     V2 --> R1 --> V3 --> V4M --> V4P
 ```
@@ -67,7 +67,7 @@ flowchart TD
 | **Bảo vệ cảnh quan & Tracking** | Không có scene guard; warmup `8` bước (~0.53s) | **`--scene auto`** (tự chuyển trong nhà/ngoài trời), **Auto-HD** `>=1920px` (`yolo11m-pose@960`), `HeavySceneGuard`, ROI zones, `PreEventFrameBuffer`, warmup **`3` bước (~0.13s)** | Khởi động AI nhanh hơn 4×, có ảnh cứu hộ ghép BEFORE/ONSET vs NOW |
 | **Tốc độ xử lý CCTV 60 FPS / 3.4K** | Giải mã đủ mọi frame, hiển thị full-res | Tự hạ nhịp `60 → 30 FPS` bằng `cap.grab()` không giải mã BGR (`skip_frames`), preview giới hạn `1280px` | Nhanh hơn **`2.89× – 3.08×`** trên `test1.mp4` / `test2.mp4`, giữ nguyên độ chính xác đồng hồ |
 | **Bảo mật & Vận hành 24/7** | Cơ bản; dễ lọt token ở debug log / chưa giới hạn RAM dài hạn | `weights_only=True`, che token Telegram ở mọi traceback/`urllib3`, che password/query URL RTSP, retry 429/5xx + rollback cooldown, chống `clock rollback`, giới hạn 1.000 snapshot | An toàn triển khai thực tế liên tục 24/7 |
-| **Kiểm thử tự động (QA)** | 6 file test cơ bản (`verify_pipeline.py` + 5 file pytest) | **17 file test — `602/602` pytest passed + `5/5` `verify_pipeline.py` passed** | Bao phủ mọi kịch bản đối kháng FP/FN, outdoor, audit hồi quy, ONNX/Cascade |
+| **Kiểm thử tự động (QA)** | 6 file test cơ bản (`verify_pipeline.py` + 5 file pytest) | **17 file test — `618/618` pytest passed + `5/5` `verify_pipeline.py` passed** | Bao phủ mọi kịch bản đối kháng FP/FN, outdoor, SOTA prediction audit, ONNX/Cascade |
 
 ---
 
@@ -203,7 +203,7 @@ Bản v2 hoàn toàn là "hộp đen". Bản v4 bổ sung hệ thống giải th
 
 ## 8. Nâng cấp Anti-ADL, Tracking & Động học Tai nạn Đường phố (4 Nhánh Quyết định)
 
-Đây là phần mở rộng lớn nhất về quy mô mã nguồn (`anti_adl.py`: `758 → 3,326` dòng; `features.py`: `563 → 998` dòng; thêm mới `outdoor_guard.py`: `1,213` dòng).
+Đây là phần mở rộng lớn nhất về quy mô mã nguồn (`anti_adl.py`: `758 → 3,504` dòng; `features.py`: `563 → 999` dòng; thêm mới `outdoor_guard.py`: `1,331` dòng).
 
 ### 8.1. Nâng cấp cốt lõi cho Nhánh 1 (AI + Anti-ADL 3 tầng) & Tracking
 
@@ -290,7 +290,7 @@ Bản v2 hoàn toàn là "hộp đen". Bản v4 bổ sung hệ thống giải th
 
 ---
 
-## 11. Kết quả Kiểm chứng Định lượng & Hệ thống Kiểm thử Tự động (602 Tests)
+## 11. Kết quả Kiểm chứng Định lượng & Hệ thống Kiểm thử Tự động (618 Tests)
 
 ### 11.1. Bảng đối chứng định lượng v2 vs v4
 
@@ -307,9 +307,37 @@ Bản v2 hoàn toàn là "hộp đen". Bản v4 bổ sung hệ thống giải th
 Chạy bằng chế độ mặc định duy nhất (`python3 main.py --source <video> --no-display --explain-hud --no-telegram` trên Apple Silicon):
 - **`test1.mp4`** (`59.59 FPS` — va chạm khuất sau xe đỗ): Thời gian xử lý giảm **`51.40s → 16.70s` (`3.08×`)**, bắt chính xác **`1 OCCLUDED_FALL`** (Nhánh 3B), **`0` FP**.
 - **`test2.mp4`** (`60.00 FPS` — tai nạn xe máy ngã sụp trực diện): Thời gian xử lý giảm **`144.21s → 49.97s` (`2.89×`)**, bắt chính xác **`1 FALL`** (`Person #1`, Nhánh 4A), **`0` FP** trên toàn bộ người đứng xem/cúi xuống cứu.
-- **`test5.mp4`** (`57.68 FPS` — đi bộ xa camera rồi rơi cống mở): Bắt chính xác **`1 PIT_FALL`** (`Person #1`, Sub-Mode 2C `rim-clipped sink`, `shrink = 27%`, `drop = 0.28H`, `vy = 2.36 H/s`, `onset = 2.063s`), **`0` FP**.
+- **`test5.mp4`** (`57.68 FPS` — đi bộ xa camera rồi rơi cống mở): Bắt chính xác **`1 PIT_FALL`** (`Person #1`, Sub-Mode 2C `rim-clipped sink`, `shrink = 25%`, `drop = 0.29H`, `vy = 2.42 H/s`), **`0` FP** và **`0` gai báo giả `is_moving` trên xe đỗ** suốt 547 khung gốc (đã loại bỏ hoàn toàn 2 gai `517 px/s` & `591 px/s` trước khi vá).
 
 ### 11.3. Kiểm thử tự động toàn hệ thống
 
-- **`python3 -m pytest -q tests/`:** **`602/602 passed`** (0 failed, 0 errors) phủ 16 bộ test tự động từ feature parity, mô hình v4, Anti-ADL đối kháng, outdoor/pit/crash fall, cascade/ONNX/INT8/SHAP đến toàn bộ lỗi hồi quy full-system audit.
+- **`python3 -m pytest -q tests/`:** **`618/618 passed`** (0 failed, 0 errors) phủ 16 bộ test tự động từ feature parity, mô hình v4, Anti-ADL đối kháng, outdoor/pit/crash fall, cascade/ONNX/INT8/SHAP đến toàn bộ lỗi hồi quy full-system audit & SOTA prediction audit (`+16` test hồi quy mới).
 - **`python3 tests/verify_pipeline.py`:** **`5/5 suites passed`** (nạp checkpoint, bit-exact parity `max_abs_diff = 0.00e+00`, Anti-ADL đa người, Telegram + cooldown 60s, chạy end-to-end trên video pixel thực).
+
+### 11.4. SOTA Prediction Audit — 18 Lỗi Dự đoán Nghiêm trọng đã Soát & Vá
+
+Trước khi đóng gói phát hành, toàn bộ đường ống suy luận từ trích xuất khớp xương đến 4 nhánh vật lý và bảo vệ cảnh quan ngoài trời đã được rà soát mã nguồn độc lập, phát hiện và vá triệt để **18 lỗi dự đoán biên (edge-case prediction bugs)** trên 5 module lõi kèm **16 bài test hồi quy mới** (`0` hồi quy trên 618 test và 3/3 video CCTV thực tế):
+
+#### A. ML, Đặc trưng & Edge Runtime (6 lỗi — `features.py`, `model.py`, `edge_runtime.py`)
+1. **Góc thân không cắt biên cho tư thế nằm bẹp cực rộng (`features.py`):** `extract_frame_sample` chuyển sang tính `torso_angle` trực tiếp trong không gian pixel (`_matched_segment_pair(kpts_xy, ...)`, vẫn giữ `torso_dy = dy_px / h_px` và giữ `normalize_frame`/`build_features` bit-exact 100%) để các ca nằm bẹp có `w_px / h_px > 5.0` không bị kẹp `aspect <= 5.0` làm méo góc thân dựng ngược.
+2. **Sàn tỷ lệ cánh tay chống plank (`features.py`):** `is_plank_arm_propped` bổ sung điều kiện `arm_dy >= 0.20 * scale_px` để nạn nhân nằm gục sát sàn có tay đặt gần ngực không bị chặn nhầm là chống tay plank/hít đất.
+3. **Kiểm định thống kê từng thành viên Ensemble (`model.py`):** `FallBiLSTMClassifier.__init__` kiểm tra nghiêm ngặt `mean`/`std` per-member (đúng shape `(feature_dim,)`, hữu hạn, `std >= 0`, lùi sạch về `mean`/`std` gốc khi `None`), ngăn `NaN` làm hỏng biến đổi affine `scale_k`/`shift_k`.
+4. **Đồng bộ override & kẹp ngưỡng cổng Cascade (`edge_runtime.py`):** `AdaptiveCascadeFallClassifier.__init__` áp dụng đầy đủ `override_threshold`/`override_seq_len`/`override_frame_stride` lên `self.meta` qua `dataclasses.replace` và kẹp `gate_threshold <= meta.threshold` để mẫu dừng ở Stage 1 không bao giờ vượt ngưỡng quyết định mà chưa qua Stage 2.
+5. **Định danh đầu ra ONNX/TensorRT, khử NaN & chia lô theo profile (`edge_runtime.py`):** Bổ sung `_resolve_named_io_outputs` (`"probs"`/`"attn_weights"`, fallback theo rank) cho cả `OnnxFallClassifier` và `TensorRTFallClassifier` (cả TRT 10 `_use_v3` lẫn TRT 8 `binding_is_input`/`get_binding_index`), sanitize `attn` TensorRT bằng `np.nan_to_num`, và tự chia chunk theo `_profile_max_batch` trong `_run_trt`.
+6. **Phân giải file sibling & kiểm định kích thước tĩnh (`edge_runtime.py`):** `load_fall_classifier` & `load_all_in_one_classifier` tự tìm sibling `.pt` khi ép `backend="pytorch"` kèm đường dẫn `.onnx`/`.engine`/`.trt`/`.plan` và duyệt đủ `(".engine", ".trt", ".plan")` cho `backend="tensorrt"`; `OnnxFallClassifier`, `TensorRTFallClassifier` và `_parse_edge_metadata` kiểm định kích thước tĩnh `seq_len`/`feature_dim`, `raw_dim >= 1`, `frame_stride >= 1`, `std >= 0`, `temperature > 0` và làm sạch `proj_feature_weights`.
+
+#### B. Anti-ADL, Tracking & 4 Nhánh Quyết định (9 lỗi — `anti_adl.py`)
+1. **Đồng bộ đồng hồ ngoài `_eff_to_raw_mono` & tái khóa tăng FPS (`_normalize_monotonic_clock`):** Thêm `_eff_to_raw_mono` quy đổi mốc `_eff_mono` về miền `now_mono` gốc cho `is_occluded_by_moving_vehicle` và `FallConfirmationEvent.onset_mono` (giữ khớp ảnh cứu hộ sau RTSP catch-up burst); đồng thời cho phép tái khóa `_nominal_frame_dt` sau chuỗi tăng FPS ổn định dài (`>= 120` khung liên tiếp, `>= 3.0s`, `std/med < 0.15`, ví dụ `15 → 30 FPS`).
+2. **Làm mới neo Nhánh 4A & thích nghi lùi sâu (`_update_approach_kinematics`):** Làm mới `pre_crash_ref_h_px`/`pre_crash_upper_y`/`pre_crash_bot_y` cho người đi thẳng ổn định (`aspect < 1.15`, `torso_angle < 0.60`, chống cúi tại chỗ) và cho phép thích nghi chiều cao đi xa dần (`depth_moved_away` + cửa reset bình tĩnh `is_upright_tall`) khi chiều cao thu nhỏ `> 25%` sau cột/cây.
+3. **Tính `valid_dt` chuẩn khi nối lại ID qua mờ chuyển động (`_try_relink_switched_track`):** Dùng timestamp của `last_valid_sample` (fallback `samples[-1]`) thay vì `last_seen_time` đã bị khung nhiễu đẩy lên, sửa lỗi chặn oan `unphysical_snap`/`med_joint_dist` ở Path A và `max(dt, valid_dt) < 0.20` ở Path B.
+4. **Siết chặt Luật 1 tư thế đứng khi khuất thân (`_is_upright_posture`):** Khi `not torso_ok` và `aspect < 0.80`, loại thẳng chân nằm ngang (`leg_angle >= 0.65`) hoặc vai nghiêng ngang (`sh_line_angle >= 0.55`) và yêu cầu bằng chứng hướng thẳng đứng dương (`head_sh_angle < 0.55`, `sh_line_angle < 0.40`, hoặc chân đứng `leg_angle < 0.55 & leg_dy_ratio >= 0.42`).
+5. **Phá hòa vùng phẳng đỉnh hố & lún chân khi đi xa (`_evaluate_vanished_tracks` Nhánh 2 `PIT_FALL`):** Phá hòa các điểm phẳng ngang của `sm_upper_y` (`<= 0.01 * max(sm_h)`) về chỉ số muộn nhất ngay trước cú sụt (`pit_apex_idx`), và đánh giá 2B `bottom_up_sink` theo cả `(first_p, first_hip_y, ref_h)` lẫn `(apex_p, apex_hip_y, local_pit_ref_h)`.
+6. **Bảo vệ người ngủ bị gộp/rơi track (`process_detections` pre-scan):** Đánh dấu `_calm_sleeper_zones[z_pid]` thành `displaced=True` (bảo toàn `ztime` gốc) khi track người ngủ mất khỏi `active_canonical_pids`, chặn báo giả khi người đi ngang hấp thụ hộp của người ngủ.
+7. **Khóa xuất hiện đứng dậy dùng chung qua lịch sử (`_evaluate_vanished_tracks`):** Mở rộng `reappeared_upright_nearby` kiểm tra thêm `_recent_upright_appearances` (`t_app >= last_seen_time + 0.10`, `pid_app != track.person_id`, khoảng cách `<= 0.55 * max(ref_h, uscale)`), ngăn báo giả muộn `PIT_FALL`/`OCCLUDED_FALL` khi người đứng dậy rồi đi ra xa.
+8. **Loại tự trùng ID ở Vanished 4A & cấm ghi tư thế sụp vào nhật ký đứng (`_evaluate_vanished_tracks`, `process_detections`):** Lọc `pid_app != track.person_id` trong kiểm tra `upright_reappeared` của Vanished 4A và không ghi các tư thế đã sụp đổ (`aspect >= 1.50` hoặc `h_px <= 0.65 * ref_h`) vào `_recent_upright_appearances`.
+9. **Chịu nhiễu 1 nhịp ở cửa sổ xác minh nằm ngang & reset streak xung (`_update_track_decision`):** Duy trì mở rộng `max_verif_steps` (trần cứng `window + min_hits`, vẫn hủy khi `post_impact_upright_streak >= 2`) miễn là `is_horizontal or post_impact_horizontal_hits > 0`, và đưa `post_impulse_horiz_streak = 0` khi mất điều kiện `is_horizontal and recent_rapid_impulse`.
+
+#### C. Outdoor Scene Guard (3 lỗi — `outdoor_guard.py`)
+1. **Ghép 1-1 toàn cục & dự đoán vận tốc xe 2 bánh/ô tô (`update_obstacles`):** Thay ghép tham lam theo thứ tự detection bằng ghép cặp 1-1 tối ưu toàn cục (`candidate_pairs` ưu tiên IoU + khóa `scale_ratio >= 0.45`), dự đoán tâm `(tcx + vx*dt, tcy + vy*dt)` cho `vehicle`/`two_wheeler` kèm ngưỡng thu giữ thích nghi `dt` (`min(1.15, max(0.55, 0.45 + 2.5*dt))` khi `dt <= 0.45s`), giúp xe chạy nhanh ở `5 Hz` giữ liền mạch `obs_id` mà không sinh bóng ma tĩnh.
+2. **Chặn triệt để gai `is_moving` giả trên xe đỗ (`update_obstacles`):** Bỏ nhánh tắt 1 khung `or (norm_speed >= 0.45)` để `tr.is_moving = (tr.moving_streak >= 2)` đòi `>= 2` nhịp chuyển động liên tiếp, bổ sung `_center_history (maxlen=4)` kiểm tra tốc độ ròng (`net_norm_speed >= 0.18` & `inst_norm_speed >= 0.15`) và suy giảm EMA `0.25×` khi `net_norm_speed < 0.15` — xóa sạch 2 gai báo giả trên xe đỗ ở `test5.mp4`.
+3. **Bộ nhớ vật cản thích nghi theo nhịp quét FPS thấp (`update_from_frame`, `_effective_obstacle_memory`, `_prune_expired`):** Giữ nguyên `detect_stride=15` nhưng theo dõi chu kỳ khung/quét thực tế để tự mở rộng cửa sổ giữ vật cản tối đa `min(4.0, cadence_dt * 1.35 + 0.25)` khi camera FPS thấp (reset khi lùi đồng hồ, thu gọn khi giảm `detect_stride`), trong khi gọi trực tiếp `update_obstacles()` vẫn tuân thủ đúng `obstacle_memory_seconds`.

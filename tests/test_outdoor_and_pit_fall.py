@@ -24,9 +24,10 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 
-from anti_adl import MultiPersonFallTracker, PersonRenderInfo, PersonStatus
+from anti_adl import MultiPersonFallTracker, PersonRenderInfo, PersonStatus, PersonTrackState
 from config import SystemConfig
 from conftest import StubBiLSTMClassifier, bbox_from_kpts, make_pose
+from features import extract_frame_sample
 from main import parse_args
 from model import FallBiLSTMClassifier
 from outdoor_guard import (
@@ -2001,3 +2002,614 @@ def test_case29_anti_fp_rim_clipped_sink_sideways_wall_crouch_and_walk_away_zero
         events.extend(evts)
     vanish_d, _ = _step_empty(tracker, n_frames=45, t_start=t, frame_shape=HD_FRAME_SHAPE)
     assert len(vanish_d) == 0, f"Slow stair-like descent triggered FP: {vanish_d}"
+
+
+# ==============================================================================
+# Anti-ADL / Tracking / Multi-Branch Audit Regression Tests (Cases 30-38)
+# ==============================================================================
+
+
+def test_case30_rtsp_burst_clock_sync_moving_bus_guard_and_rescue_snapshot(
+    classifier: FallBiLSTMClassifier,
+) -> None:
+    """
+    Finding #1a: After a live RTSP catch-up burst drifts `_eff_mono` ahead of raw
+    `now_mono`, external timestamps passed to `scene_guard.is_occluded_by_moving_vehicle`
+    and emitted in `FallConfirmationEvent.onset_mono` MUST stay synchronized with raw
+    `now_mono` so moving-vehicle occlusion stays active and PreEventFrameBuffer fetches
+    the true pre-fall onset frame.
+    """
+    cfg = SystemConfig()
+    # Part A: Moving-bus occlusion AFTER a 1.0s RTSP catch-up burst -> 0 FP!
+    tr_bus = MultiPersonFallTracker(
+        StubBiLSTMClassifier(classifier, prob_fn=0.10),
+        cfg.pose,
+        cfg.bilstm,
+        cfg.anti_adl,
+        pit_fall_cfg=cfg.pit_fall,
+    )
+    sg = HeavySceneGuard(load_model=False)
+    t = 0.0
+    for _ in range(30):
+        t += DT
+        tr_bus.process_detections(
+            np.empty((0,), dtype=np.int64),
+            np.empty((0, 4), dtype=np.float32),
+            np.empty((0, 17, 3), dtype=np.float32),
+            t,
+            1700000000.0 + t,
+            frame_shape=HD_FRAME_SHAPE,
+            scene_guard=sg,
+        )
+    # 1.0s RTSP burst (60 frames at 1/60s -> _eff_mono leads raw t by +1.0s)
+    for _ in range(60):
+        t += 1.0 / 60.0
+        tr_bus.process_detections(
+            np.empty((0,), dtype=np.int64),
+            np.empty((0, 4), dtype=np.float32),
+            np.empty((0, 17, 3), dtype=np.float32),
+            t,
+            1700000000.0 + t,
+            frame_shape=HD_FRAME_SHAPE,
+            scene_guard=sg,
+        )
+    assert (tr_bus._eff_mono - t) >= 0.90
+
+    ev_bus = []
+    for f in range(1, 70):
+        t += DT
+        bx1 = 50.0 + 18.0 * f
+        sg.update_obstacles(
+            [
+                {
+                    "category": "vehicle",
+                    "label": "bus",
+                    "bbox_xyxy": np.array([bx1, 200.0, bx1 + 220.0, 480.0], np.float32),
+                    "confidence": 0.90,
+                }
+            ],
+            t,
+        )
+        if f <= 15:
+            drop = max(0.0, (f - 9) * 18.0)
+            k = make_pose(tilt_deg=0.0, body_height=140.0, cx=320.0, ankle_y=400.0 + drop)
+            _, ev = _step_single(tr_bus, pid=501, kpts=k, t=t, scene_guard=sg, frame_shape=HD_FRAME_SHAPE)
+        else:
+            _, ev = tr_bus.process_detections(
+                np.empty((0,), dtype=np.int64),
+                np.empty((0, 4), dtype=np.float32),
+                np.empty((0, 17, 3), dtype=np.float32),
+                t,
+                1700000000.0 + t,
+                frame_shape=HD_FRAME_SHAPE,
+                scene_guard=sg,
+            )
+        ev_bus.extend(ev)
+    assert len(ev_bus) == 0, f"Post-burst clock drift broke moving-bus guard: {ev_bus}"
+
+    # Part B: Genuine PIT_FALL after a 1.0s RTSP burst -> `onset_mono` maps to pre-fall frame in PreEventFrameBuffer
+    tr_pit = MultiPersonFallTracker(
+        StubBiLSTMClassifier(classifier, prob_fn=0.10),
+        cfg.pose,
+        cfg.bilstm,
+        cfg.anti_adl,
+        pit_fall_cfg=cfg.pit_fall,
+    )
+    pbuf = PreEventFrameBuffer(max_seconds=3.5, sample_hz=15.0)
+    t = 0.0
+    for _ in range(30):
+        t += DT
+        tr_pit.process_detections(
+            np.empty((0,), dtype=np.int64),
+            np.empty((0, 4), dtype=np.float32),
+            np.empty((0, 17, 3), dtype=np.float32),
+            t,
+            1700000000.0 + t,
+            frame_shape=HD_FRAME_SHAPE,
+        )
+    for _ in range(60):
+        t += 1.0 / 60.0
+        tr_pit.process_detections(
+            np.empty((0,), dtype=np.int64),
+            np.empty((0, 4), dtype=np.float32),
+            np.empty((0, 17, 3), dtype=np.float32),
+            t,
+            1700000000.0 + t,
+            frame_shape=HD_FRAME_SHAPE,
+        )
+    ev_pit = []
+    t_plunge_start = None
+    for f in range(1, 70):
+        t += DT
+        frame = np.full((64, 64, 3), min(255, f), dtype=np.uint8)
+        pbuf.record(frame, t)
+        if f <= 15:
+            if f == 9:
+                t_plunge_start = t
+            drop = max(0.0, (f - 9) * 18.0)
+            k = make_pose(tilt_deg=0.0, body_height=140.0, cx=320.0, ankle_y=400.0 + drop)
+            _, ev = _step_single(tr_pit, pid=502, kpts=k, t=t, frame_shape=HD_FRAME_SHAPE)
+        else:
+            _, ev = tr_pit.process_detections(
+                np.empty((0,), dtype=np.int64),
+                np.empty((0, 4), dtype=np.float32),
+                np.empty((0, 17, 3), dtype=np.float32),
+                t,
+                1700000000.0 + t,
+                frame_shape=HD_FRAME_SHAPE,
+            )
+        ev_pit.extend(ev)
+    assert len(ev_pit) == 1 and ev_pit[0].event_type == "PIT_FALL"
+    assert ev_pit[0].onset_mono is not None and t_plunge_start is not None
+    assert abs(ev_pit[0].onset_mono - t_plunge_start) <= 0.15
+    fetched = pbuf.get_frame_near(ev_pit[0].onset_mono)
+    assert fetched is not None and 7 <= int(fetched[0, 0, 0]) <= 12
+
+
+def test_case31_upward_fps_switch_15_to_30_relocks_clock_and_catches_fall(
+    classifier: FallBiLSTMClassifier,
+) -> None:
+    """
+    Finding #1b: A sustained steady upward FPS switch (e.g. 15 FPS low-light -> 30 FPS
+    daylight) MUST re-lock `_nominal_frame_dt` instead of staying stuck at 2.0x speed
+    forever, so real falls after the FPS increase are detected at full kinematic speed.
+    """
+    cfg = SystemConfig()
+    tracker = MultiPersonFallTracker(
+        StubBiLSTMClassifier(classifier, prob_fn=0.92),
+        cfg.pose,
+        cfg.bilstm,
+        cfg.anti_adl,
+    )
+    t = 0.0
+    # 2s @ 15 FPS -> locks nominal_dt = 1/15
+    for _ in range(30):
+        t += 1.0 / 15.0
+        k = make_pose(tilt_deg=0.0, body_height=180.0, cx=320.0, ankle_y=420.0)
+        _step_single(tracker, pid=510, kpts=k, t=t)
+    assert tracker._nominal_frame_dt == pytest.approx(1.0 / 15.0, rel=0.05)
+
+    # 5s @ 30 FPS (150 steady frames) -> must re-lock nominal_dt to ~1/30
+    for _ in range(150):
+        t += 1.0 / 30.0
+        k = make_pose(tilt_deg=0.0, body_height=180.0, cx=320.0, ankle_y=420.0)
+        _step_single(tracker, pid=510, kpts=k, t=t)
+    assert tracker._nominal_frame_dt == pytest.approx(1.0 / 30.0, rel=0.10)
+
+    # Real 0.85s fall at 30 FPS -> MUST confirm FALL!
+    events = []
+    for f in range(1, 56):
+        t += 1.0 / 30.0
+        p = min(1.0, f / 25.0)
+        k = make_pose(tilt_deg=85.0 * p, body_height=180.0, cx=320.0, ankle_y=420.0)
+        _, ev = _step_single(tracker, pid=510, kpts=k, t=t)
+        events.extend(ev)
+    assert len(events) == 1 and events[0].event_type == "FALL"
+
+
+def test_case32_branch4a_leaning_rider_and_pole_occlusion_depth_anchor_refresh(
+    classifier: FallBiLSTMClassifier,
+) -> None:
+    """
+    Finding #2: Branch 4A depth anchors (`pre_crash_ref_h_px`, `pre_crash_upper_y`) MUST
+    adapt continuously for leaning riders (`torso_angle ~30 deg`) moving toward/away from
+    camera AND for upright riders receding >25% behind a brief pole/tree occlusion.
+    """
+    cfg = SystemConfig()
+    # Parts A & B: 30-deg leaning rider approaching & receding before hard crash
+    for direction in ("toward_camera", "away_from_camera"):
+        tracker = MultiPersonFallTracker(
+            StubBiLSTMClassifier(classifier, prob_fn=0.10),
+            cfg.pose,
+            cfg.bilstm,
+            cfg.anti_adl,
+            pit_fall_cfg=cfg.pit_fall,
+        )
+        events = []
+        t = 0.0
+        for f in range(45):
+            t += DT
+            frac = f / 44.0
+            if direction == "toward_camera":
+                h, cx, ank_y = 70.0 + 90.0 * frac, 200.0 + 260.0 * frac, 270.0 + 280.0 * frac
+            else:
+                h, cx, ank_y = 160.0 - 90.0 * frac, 200.0 + 260.0 * frac, 550.0 - 280.0 * frac
+            k = make_pose(tilt_deg=30.0, body_height=h, cx=cx, ankle_y=ank_y)
+            _, ev = _step_single(tracker, pid=520, kpts=k, t=t, frame_shape=HD_FRAME_SHAPE)
+            events.extend(ev)
+        for _ in range(45):
+            t += DT
+            k = make_pose(tilt_deg=85.0, body_height=h, cx=cx, ankle_y=ank_y)
+            _, ev = _step_single(tracker, pid=520, kpts=k, t=t, frame_shape=HD_FRAME_SHAPE)
+            events.extend(ev)
+        assert len(events) == 1 and events[0].event_type == "FALL", (
+            f"Leaning rider crash ({direction}) missed: {events}"
+        )
+
+    # Part C: 100% upright rider receding >25% behind a 0.6s pole occlusion before crash
+    tracker_c = MultiPersonFallTracker(
+        StubBiLSTMClassifier(classifier, prob_fn=0.10),
+        cfg.pose,
+        cfg.bilstm,
+        cfg.anti_adl,
+        pit_fall_cfg=cfg.pit_fall,
+    )
+    events_c = []
+    t = 0.0
+    for f in range(15):
+        t += DT
+        k = make_pose(tilt_deg=5.0, body_height=200.0, cx=200.0 + 14.0 * f, ankle_y=550.0)
+        _, ev = _step_single(tracker_c, pid=521, kpts=k, t=t, frame_shape=HD_FRAME_SHAPE)
+        events_c.extend(ev)
+    t += 0.60  # brief pole occlusion while receding from h=200 -> h=130
+    for f in range(30):
+        t += DT
+        frac = f / 29.0
+        h, cx, ank_y = 130.0 - 40.0 * frac, 460.0 + 12.0 * f, 380.0 - 90.0 * frac
+        k = make_pose(tilt_deg=5.0, body_height=h, cx=cx, ankle_y=ank_y)
+        _, ev = _step_single(tracker_c, pid=521, kpts=k, t=t, frame_shape=HD_FRAME_SHAPE)
+        events_c.extend(ev)
+    for _ in range(45):
+        t += DT
+        k = make_pose(tilt_deg=85.0, body_height=h, cx=cx, ankle_y=ank_y)
+        _, ev = _step_single(tracker_c, pid=521, kpts=k, t=t, frame_shape=HD_FRAME_SHAPE)
+        events_c.extend(ev)
+    assert len(events_c) == 1 and events_c[0].event_type == "FALL"
+
+
+def test_case33_motion_blur_relink_uses_valid_dt_without_false_unphysical_snap(
+    classifier: FallBiLSTMClassifier,
+) -> None:
+    """
+    Finding #3: Real fall undergoing 0.30s of low-confidence motion blur under ID 1
+    followed by a floor ByteTrack ID switch to ID 2 MUST NOT falsely trip `unphysical_snap`
+    due to noisy-frame-bumped `last_seen_time`, and MUST relink & confirm FALL.
+    """
+    cfg = SystemConfig()
+    tracker = MultiPersonFallTracker(
+        StubBiLSTMClassifier(classifier, prob_fn=0.92),
+        cfg.pose,
+        cfg.bilstm,
+        cfg.anti_adl,
+    )
+    events = []
+    t = 0.0
+    for _ in range(30):
+        t += DT
+        k = make_pose(tilt_deg=0.0, body_height=180.0, cx=320.0, ankle_y=420.0)
+        _, ev = _step_single(tracker, pid=530, kpts=k, t=t)
+        events.extend(ev)
+    for f in range(1, 7):
+        t += DT
+        k = make_pose(tilt_deg=35.0 * f / 6.0, body_height=180.0, cx=320.0, ankle_y=420.0)
+        _, ev = _step_single(tracker, pid=530, kpts=k, t=t)
+        events.extend(ev)
+    # 0.30s (9 frames) of low-conf blurred frames under old ID 530
+    for f in range(1, 10):
+        t += DT
+        ang = 35.0 + 45.0 * f / 9.0
+        k_vis = make_pose(tilt_deg=ang, body_height=180.0, cx=320.0, ankle_y=420.0)
+        k_blur = k_vis.copy()
+        k_blur[:, 2] = 0.10
+        _, ev = _step_single(tracker, pid=530, kpts=k_blur, bbox=bbox_from_kpts(k_vis), t=t)
+        events.extend(ev)
+    # Clean horizontal floor impact with switched ByteTrack ID 531
+    for _ in range(45):
+        t += DT
+        k = make_pose(tilt_deg=85.0, body_height=180.0, cx=320.0, ankle_y=420.0)
+        _, ev = _step_single(tracker, pid=531, kpts=k, t=t)
+        events.extend(ev)
+    assert tracker.tracks[531].person_id == 530
+    assert len(events) == 1 and events[0].person_id == 530
+
+
+def test_case34_occluded_horizontal_legs_and_sideways_shoulders_never_marked_upright(
+    classifier: FallBiLSTMClassifier,
+) -> None:
+    """
+    Finding #4: `_is_upright_posture` Rule 1 MUST NOT classify `not torso_ok` poses with
+    horizontal legs (~90 deg) or vertical sideways shoulders (~87 deg) as UPRIGHT, and a
+    1-frame sideways-shoulder occlusion MUST NOT wipe Branch 4A `crash_collapse_onset_mono`.
+    """
+    cfg = SystemConfig()
+    tracker = MultiPersonFallTracker(
+        StubBiLSTMClassifier(classifier, prob_fn=0.10),
+        cfg.pose,
+        cfg.bilstm,
+        cfg.anti_adl,
+        pit_fall_cfg=cfg.pit_fall,
+    )
+    dummy_tr = PersonTrackState(person_id=1, seq_len=30, frame_stride=2, ref_standing_h_px=180.0)
+
+    k_horz_legs = np.zeros((17, 3), dtype=np.float32)
+    k_horz_legs[11] = [300, 400, 0.9]
+    k_horz_legs[13] = [340, 400, 0.9]
+    k_horz_legs[15] = [380, 400, 0.9]
+    k_horz_legs[9] = [320, 280, 0.9]
+    s_hl = extract_frame_sample(k_horz_legs, timestamp_mono=1.0)
+    assert not tracker._is_upright_posture(s_hl, dummy_tr)
+
+    k_side_sh = np.zeros((17, 3), dtype=np.float32)
+    k_side_sh[5] = [300, 320, 0.9]
+    k_side_sh[6] = [306, 400, 0.9]
+    k_side_sh[7] = [350, 340, 0.9]
+    k_side_sh[8] = [345, 390, 0.9]
+    s_sh = extract_frame_sample(k_side_sh, timestamp_mono=1.0)
+    assert not tracker._is_upright_posture(s_sh, dummy_tr)
+
+    # Branch 4A onset survives 1 occluded sideways-shoulder frame and still confirms!
+    t = 0.0
+    events = []
+    for f in range(20):
+        t += DT
+        cx = 150.0 + 16.0 * f
+        k = make_pose(tilt_deg=10.0, body_height=150.0, cx=cx, ankle_y=420.0)
+        _, ev = _step_single(tracker, pid=540, kpts=k, t=t, frame_shape=HD_FRAME_SHAPE)
+        events.extend(ev)
+    for _ in range(15):
+        t += DT
+        k = make_pose(tilt_deg=85.0, body_height=150.0, cx=cx, ankle_y=420.0)
+        _, ev = _step_single(tracker, pid=540, kpts=k, t=t, frame_shape=HD_FRAME_SHAPE)
+        events.extend(ev)
+    assert tracker.tracks[540].crash_collapse_onset_mono is not None
+
+    t += DT
+    k_occ = np.zeros((17, 3), dtype=np.float32)
+    k_occ[5] = [cx, 350, 0.9]
+    k_occ[6] = [cx + 4, 420, 0.9]
+    k_occ[7] = [cx + 40, 365, 0.9]
+    k_occ[8] = [cx + 38, 410, 0.9]
+    _step_single(tracker, pid=540, kpts=k_occ, bbox=_visible_bbox_from_kpts(k_occ), t=t, frame_shape=HD_FRAME_SHAPE)
+    assert tracker.tracks[540].crash_collapse_onset_mono is not None
+
+    for _ in range(20):
+        t += DT
+        k = make_pose(tilt_deg=85.0, body_height=150.0, cx=cx, ankle_y=420.0)
+        _, ev = _step_single(tracker, pid=540, kpts=k, t=t, frame_shape=HD_FRAME_SHAPE)
+        events.extend(ev)
+    assert len(events) == 1 and events[0].event_type == "FALL"
+
+
+def test_case35_pit_fall_lateral_walk_in_and_walk_away_bottom_up_sink(
+    classifier: FallBiLSTMClassifier,
+) -> None:
+    """
+    Finding #5a & #5b: Branch 2 (`PIT_FALL`) MUST detect both:
+      A. Lateral walk-in across a flat sidewalk followed by a straight vertical manhole plunge.
+      B. Walking away from the camera followed by a bottom-up manhole sink where `sm_upper_y`
+         drops below `apex_p.hip_y` while remaining above the closer-to-camera `first_hip_y`.
+    """
+    cfg = SystemConfig()
+    # Part A: Lateral walk-in -> straight vertical plunge
+    tr_a = MultiPersonFallTracker(
+        StubBiLSTMClassifier(classifier, prob_fn=0.10),
+        cfg.pose,
+        cfg.bilstm,
+        cfg.anti_adl,
+        pit_fall_cfg=cfg.pit_fall,
+    )
+    t = 0.0
+    for f in range(18):
+        t += DT
+        cx = 200.0 + 6.0 * f
+        k = make_pose(tilt_deg=0.0, body_height=150.0, cx=cx, ankle_y=400.0)
+        _step_single(tr_a, pid=550, kpts=k, t=t, frame_shape=HD_FRAME_SHAPE)
+    for f in range(1, 7):
+        t += DT
+        k = make_pose(tilt_deg=0.0, body_height=150.0, cx=cx, ankle_y=400.0 + 15.0 * f)
+        _step_single(tr_a, pid=550, kpts=k, t=t, frame_shape=HD_FRAME_SHAPE)
+    ev_a, _ = _step_empty(tr_a, n_frames=45, t_start=t, frame_shape=HD_FRAME_SHAPE)
+    assert len(ev_a) == 1 and ev_a[0].event_type == "PIT_FALL"
+
+    # Part B: Walk away -> bottom-up manhole sink (lower limbs clipped below pavement rim)
+    tr_b = MultiPersonFallTracker(
+        StubBiLSTMClassifier(classifier, prob_fn=0.10),
+        cfg.pose,
+        cfg.bilstm,
+        cfg.anti_adl,
+        pit_fall_cfg=cfg.pit_fall,
+    )
+    t = 0.0
+    for f in range(15):
+        t += DT
+        frac = f / 14.0
+        k = make_pose(
+            tilt_deg=0.0,
+            body_height=220.0 - 60.0 * frac,
+            cx=320.0,
+            ankle_y=420.0 - 120.0 * frac,
+        )
+        _step_single(tr_b, pid=551, kpts=k, t=t, frame_shape=HD_FRAME_SHAPE)
+    for f in range(1, 8):
+        t += DT
+        k = make_pose(tilt_deg=0.0, body_height=160.0, cx=320.0, ankle_y=300.0 + 12.8 * f)
+        for j in range(17):
+            if k[j, 1] > 295.0:
+                k[j, 2] = 0.0
+        _step_single(
+            tr_b,
+            pid=551,
+            kpts=k,
+            bbox=_visible_bbox_from_kpts(k),
+            t=t,
+            frame_shape=HD_FRAME_SHAPE,
+        )
+    ev_b, _ = _step_empty(tr_b, n_frames=45, t_start=t, frame_shape=HD_FRAME_SHAPE)
+    assert len(ev_b) == 1 and ev_b[0].event_type == "PIT_FALL"
+    assert "bottom-up sink" in ev_b[0].reason.lower()
+
+
+@pytest.mark.parametrize("use_stub", [False, True], ids=["real_clf", "stub_0.92"])
+def test_case36_calm_sleeper_dropped_and_absorbed_by_walker_zero_fp(
+    classifier: FallBiLSTMClassifier, use_stub: bool
+) -> None:
+    """
+    Finding #6: When an upright walker overlaps an established calm sleeper and NMS/ByteTrack
+    drops the sleeper track (ID 1) while snapping the walker track (ID 2) onto the sleeper's
+    exact horizontal body, the displaced calm-sleeper guard MUST suppress false FALL alerts.
+    """
+    cfg = SystemConfig()
+    clf = StubBiLSTMClassifier(classifier, prob_fn=0.92) if use_stub else classifier
+    tracker = MultiPersonFallTracker(clf, cfg.pose, cfg.bilstm, cfg.anti_adl)
+    k_sleep = make_pose(tilt_deg=85.0, body_height=180.0, cx=260.0, ankle_y=420.0)
+    events = []
+    for f in range(1, 120):
+        t = f * DT
+        k_walk = make_pose(tilt_deg=0.0, body_height=180.0, cx=140.0 + 4.0 * f, ankle_y=420.0)
+        if f < 40:
+            ids = np.array([1, 2], dtype=np.int64)
+            kpts_b = np.stack([k_sleep, k_walk], axis=0)
+            bbs = np.stack([bbox_from_kpts(k_sleep), bbox_from_kpts(k_walk)], axis=0)
+        else:
+            ids = np.array([2], dtype=np.int64)
+            kpts_b = k_sleep[None]
+            bbs = bbox_from_kpts(k_sleep)[None]
+        _, ev = tracker.process_detections(ids, bbs, kpts_b, t, 1700000000.0 + t)
+        events.extend(ev)
+    assert len(events) == 0, f"Dropped calm sleeper absorbed by walker fired FP (stub={use_stub}): {events}"
+
+
+def test_case37_vanished_track_delayed_fp_blocked_after_upright_reappearance_walks_away(
+    classifier: FallBiLSTMClassifier,
+) -> None:
+    """
+    Finding #7: If a person drops off a step (ID 1 vanishes), reappears upright under a new
+    ID (ID 2) on the vanish spot for 1.2s, and then walks away, the vanished track MUST NOT
+    fire a delayed false-positive PIT_FALL once ID 2 leaves the immediate spot.
+    """
+    cfg = SystemConfig()
+    tracker = MultiPersonFallTracker(
+        StubBiLSTMClassifier(classifier, prob_fn=0.10),
+        cfg.pose,
+        cfg.bilstm,
+        cfg.anti_adl,
+        pit_fall_cfg=cfg.pit_fall,
+    )
+    events = []
+    t = 0.0
+    for f in range(1, 10):
+        t += DT
+        drop = 0.0 if f <= 3 else (f - 3) * 16.0
+        k = make_pose(tilt_deg=0.0, body_height=150.0, cx=320.0, ankle_y=360.0 + drop)
+        _, ev = _step_single(tracker, pid=570, kpts=k, t=t, frame_shape=HD_FRAME_SHAPE)
+        events.extend(ev)
+    _, t = _step_empty(tracker, n_frames=9, t_start=t, frame_shape=HD_FRAME_SHAPE)
+    for f in range(1, 75):
+        t += DT
+        cx = 385.0 if f <= 36 else (385.0 + 12.0 * (f - 36))
+        k = make_pose(tilt_deg=0.0, body_height=150.0, cx=cx, ankle_y=456.0)
+        _, ev = _step_single(tracker, pid=571, kpts=k, t=t, frame_shape=HD_FRAME_SHAPE)
+        events.extend(ev)
+    assert len(events) == 0, f"Delayed FP fired after upright reappearance walked away: {events}"
+
+
+def test_case38_vanished_branch4a_no_self_cancel_and_stage2_jitter_tolerance(
+    classifier: FallBiLSTMClassifier,
+) -> None:
+    """
+    Finding #8 & #9:
+      A. Vanished Branch 4A MUST NOT self-cancel when the victim's own track produces a
+         collapsed non-horizontal tumble frame (`h=0.60H, aspect=1.67, torso=35 deg`)
+         between impact onset and disappearance.
+      B. Stage 2 `verifying_post_impact` MUST NOT snap `max_verif_steps` back from 9 to 6
+         and abort on a single non-horizontal/non-upright jitter step when already holding
+         2/3 floor hits.
+    """
+    cfg = SystemConfig()
+    # Part A: Vanished Branch 4A survives victim's own collapsed tumble frame
+    tr_a = MultiPersonFallTracker(
+        StubBiLSTMClassifier(classifier, prob_fn=0.10),
+        cfg.pose,
+        cfg.bilstm,
+        cfg.anti_adl,
+        pit_fall_cfg=cfg.pit_fall,
+    )
+    events_a = []
+    t = 0.0
+    for f in range(20):
+        t += DT
+        cx = 150.0 + 16.0 * f
+        k = make_pose(tilt_deg=10.0, body_height=150.0, cx=cx, ankle_y=420.0)
+        _, ev = _step_single(tr_a, pid=580, kpts=k, t=t, frame_shape=HD_FRAME_SHAPE)
+        events_a.extend(ev)
+    for _ in range(10):
+        t += DT
+        k = make_pose(tilt_deg=85.0, body_height=150.0, cx=cx, ankle_y=420.0)
+        _, ev = _step_single(tr_a, pid=580, kpts=k, t=t, frame_shape=HD_FRAME_SHAPE)
+        events_a.extend(ev)
+    # 1 collapsed tumble frame (`h=0.60H`, `aspect=1.67`, `torso_angle=35 deg`)
+    t += DT
+    k_tumble = np.zeros((17, 3), dtype=np.float32)
+    k_tumble[15] = [cx + 10, 420, 0.9]
+    k_tumble[16] = [cx + 10, 418, 0.9]
+    k_tumble[13] = [cx + 50, 418, 0.9]
+    k_tumble[14] = [cx + 50, 416, 0.9]
+    k_tumble[11] = [cx + 90, 415, 0.9]
+    k_tumble[12] = [cx + 92, 415, 0.9]
+    k_tumble[5] = [cx + 118, 375, 0.9]
+    k_tumble[6] = [cx + 120, 375, 0.9]
+    k_tumble[7] = [cx + 138, 392, 0.9]
+    k_tumble[8] = [cx + 140, 392, 0.9]
+    k_tumble[9] = [cx + 158, 412, 0.9]
+    k_tumble[10] = [cx + 160, 412, 0.9]
+    k_tumble[0] = [cx + 128, 330, 0.9]
+    k_tumble[1] = [cx + 126, 330, 0.9]
+    k_tumble[2] = [cx + 130, 330, 0.9]
+    k_tumble[3] = [cx + 124, 334, 0.9]
+    k_tumble[4] = [cx + 132, 334, 0.9]
+    _, ev = _step_single(
+        tr_a, pid=580, kpts=k_tumble, bbox=_visible_bbox_from_kpts(k_tumble), t=t, frame_shape=HD_FRAME_SHAPE
+    )
+    events_a.extend(ev)
+    for _ in range(2):
+        t += DT
+        k = make_pose(tilt_deg=85.0, body_height=150.0, cx=cx, ankle_y=420.0)
+        _, ev = _step_single(tr_a, pid=580, kpts=k, t=t, frame_shape=HD_FRAME_SHAPE)
+        events_a.extend(ev)
+    ev_van, _ = _step_empty(tr_a, n_frames=45, t_start=t, frame_shape=HD_FRAME_SHAPE)
+    events_a.extend(ev_van)
+    assert len(events_a) == 1 and events_a[0].event_type == "FALL"
+
+    # Part B: Stage 2 verification tolerates 1 non-horizontal/non-upright jitter step at step 8 with 2/3 hits
+    tr_b = MultiPersonFallTracker(
+        StubBiLSTMClassifier(classifier, prob_fn=0.92),
+        cfg.pose,
+        cfg.bilstm,
+        cfg.anti_adl,
+    )
+    events_b = []
+    t = 0.0
+    for _ in range(30):
+        t += DT
+        k = make_pose(tilt_deg=0.0, body_height=180.0, cx=320.0, ankle_y=420.0)
+        _, ev = _step_single(tr_b, pid=581, kpts=k, t=t)
+        events_b.extend(ev)
+    for f in range(1, 20):
+        t += DT
+        k = make_pose(tilt_deg=min(45.0, 45.0 * f / 6.0), body_height=180.0, cx=320.0, ankle_y=420.0)
+        _, ev = _step_single(tr_b, pid=581, kpts=k, t=t)
+        events_b.extend(ev)
+        if tr_b.tracks[581].verifying_post_impact and tr_b.tracks[581].post_impact_steps_elapsed == 5:
+            break
+    assert tr_b.tracks[581].verifying_post_impact and tr_b.tracks[581].post_impact_steps_elapsed == 5
+    # 2 horizontal floor steps (hits = 2/3, steps = 7)
+    for _ in range(4):
+        t += DT
+        k = make_pose(tilt_deg=85.0, body_height=180.0, cx=320.0, ankle_y=420.0)
+        _, ev = _step_single(tr_b, pid=581, kpts=k, t=t)
+        events_b.extend(ev)
+    assert tr_b.tracks[581].verifying_post_impact and tr_b.tracks[581].post_impact_horizontal_hits == 2
+    # 1 non-horizontal, non-upright jitter step at step 8 -> MUST NOT abort!
+    for _ in range(2):
+        t += DT
+        k = make_pose(tilt_deg=46.0, body_height=180.0, cx=320.0, ankle_y=420.0)
+        _, ev = _step_single(tr_b, pid=581, kpts=k, t=t)
+        events_b.extend(ev)
+    assert tr_b.tracks[581].verifying_post_impact
+    # Step 9 horizontal -> confirms FALL!
+    for _ in range(2):
+        t += DT
+        k = make_pose(tilt_deg=85.0, body_height=180.0, cx=320.0, ankle_y=420.0)
+        _, ev = _step_single(tr_b, pid=581, kpts=k, t=t)
+        events_b.extend(ev)
+    assert len(events_b) == 1 and events_b[0].event_type == "FALL"

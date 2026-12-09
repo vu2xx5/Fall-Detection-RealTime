@@ -21,11 +21,11 @@
 1. [Bản đồ Kiến trúc & Hành trình của 1 Khung hình Video](#1-bản-đồ-kiến-trúc--hành-trình-của-1-khung-hình-video)
 2. [Giải thích Chi tiết 13 Module Runtime Lõi](#2-giải-thích-chi-tiết-13-module-runtime-lõi)
    - [2.1 `config.py` (481 dòng) — Trung tâm Cấu hình & Model Profiles](#21-configpy-481-dòng--trung-tâm-cấu-hình--model-profiles)
-   - [2.2 `features.py` (998 dòng) — Chuẩn hóa 52-D, Đặc trưng 108-D & Động học Cửa sổ](#22-featurespy-998-dòng--chuẩn-hóa-52-d-đặc-trưng-108-d--động-học-cửa-sổ)
-   - [2.3 `model.py` (997 dòng) — 3 Kiến trúc Deep Learning & Safe PyTorch Loader](#23-modelpy-997-dòng--3-kiến-trúc-deep-learning--safe-pytorch-loader)
-   - [2.4 `edge_runtime.py` (1.015 dòng) — ONNX, TensorRT & 2-Stage Adaptive Cascade + Auto-MPS](#24-edge_runtimepy-1015-dòng--onnx-tensorrt--2-stage-adaptive-cascade--auto-mps)
-   - [2.5 `anti_adl.py` (3.326 dòng) — Máy Trạng thái Đa người, Anti-ADL 3 Tầng & 4 Nhánh Phát hiện](#25-anti_adlpy-3326-dòng--máy-trạng-thái-đa-người-anti-adl-3-tầng--4-nhánh-phát-hiện)
-   - [2.6 `outdoor_guard.py` (1.213 dòng) — HeavySceneGuard, ROI, Clutter Filter & Ảnh Cứu hộ](#26-outdoor_guardpy-1213-dòng--heavysceneguard-roi-clutter-filter--ảnh-cứu-hộ)
+   - [2.2 `features.py` (999 dòng) — Chuẩn hóa 52-D, Đặc trưng 108-D & Động học Cửa sổ](#22-featurespy-999-dòng--chuẩn-hóa-52-d-đặc-trưng-108-d--động-học-cửa-sổ)
+   - [2.3 `model.py` (1.021 dòng) — 3 Kiến trúc Deep Learning & Safe PyTorch Loader](#23-modelpy-1021-dòng--3-kiến-trúc-deep-learning--safe-pytorch-loader)
+   - [2.4 `edge_runtime.py` (1.242 dòng) — ONNX, TensorRT & 2-Stage Adaptive Cascade + Auto-MPS](#24-edge_runtimepy-1242-dòng--onnx-tensorrt--2-stage-adaptive-cascade--auto-mps)
+   - [2.5 `anti_adl.py` (3.504 dòng) — Máy Trạng thái Đa người, Anti-ADL 3 Tầng & 4 Nhánh Phát hiện](#25-anti_adlpy-3504-dòng--máy-trạng-thái-đa-người-anti-adl-3-tầng--4-nhánh-phát-hiện)
+   - [2.6 `outdoor_guard.py` (1.331 dòng) — HeavySceneGuard, ROI, Clutter Filter & Ảnh Cứu hộ](#26-outdoor_guardpy-1331-dòng--heavysceneguard-roi-clutter-filter--ảnh-cứu-hộ)
    - [2.7 `main.py` (1.333 dòng) — Nhạc trưởng `FallDetectionEngine` & CLI](#27-mainpy-1333-dòng--nhạc-trưởng-falldetectionengine--cli)
    - [2.8 `stream_loader.py` (550 dòng) — Đọc Webcam / RTSP / MP4, Reconnect & Redaction](#28-stream_loaderpy-550-dòng--đọc-webcam--rtsp--mp4-reconnect--redaction)
    - [2.9 `telegram_alert.py` (686 dòng) — Cảnh báo Telegram Bất đồng bộ, Retry & Cooldown 60s](#29-telegram_alertpy-686-dòng--cảnh-báo-telegram-bất-đồng-bộ-retry--cooldown-60s)
@@ -116,7 +116,7 @@ Khi câu hỏi vấn đáp là **"Hãy mô tả luồng dữ liệu đi qua các
 
 ---
 
-### 2.2 `features.py` (998 dòng) — Chuẩn hóa 52-D, Đặc trưng 108-D & Động học Cửa sổ
+### 2.2 `features.py` (999 dòng) — Chuẩn hóa 52-D, Đặc trưng 108-D & Động học Cửa sổ
 
 **Vai trò:** Đảm bảo **khớp bit-for-bit (`max_abs_diff = 0.0`)** giữa quy trình trích xuất đặc trưng lúc huấn luyện và suy luận thời gian thực, đồng thời tính toàn bộ hình học khung hình (`FramePoseSample`) và động học chống nhiễu (`WindowKinematics`) cho Anti-ADL.
 
@@ -152,13 +152,13 @@ Khi câu hỏi vấn đáp là **"Hãy mô tả luồng dữ liệu đi qua các
 | `build_features(raw, min_conf=0.20)` | Biến đổi `(T, 52)` hoặc `(N, T, 52)` thành `(..., 108)` theo đúng bảng 108 chiều trên (khử NaN/Inf trước khi tính). |
 | `standardize_features(features, mean, std)` | Tính `(x - mean) / std` dạng `float32`, tự gán `std=1` nếu `std==0` hoặc không hữu hạn. |
 | `_matched_segment_pair(pts, valid_mask, la, ra, lb, rb)` | **Khử sai số góc chéo (diagonal bias):** Nếu đủ 4 khớp thì lấy trung điểm 2 bên; nếu chỉ thấy 1 bên thì ghép đúng trái–trái hoặc phải–phải; nếu chỉ thấy chéo (vai trái + hông phải) thì trả `None` để bề rộng cơ thể không biến thành góc nghiêng giả. |
-| `extract_frame_sample(kpts, ...)` | Tạo `FramePoseSample`: (1) Đánh dấu `is_noisy_or_occluded` dựa trên `mean_conf_valid` (trên các khớp *nhìn thấy*, nên người bị khuất chân vẫn được giữ lại); (2) Tính góc thân, đùi, cẳng chân, chân tổng hợp, đường vai (`sh_span >= 0.15*scale`), đầu–vai (`head_sh`, đòi đủ cả 2 vai); (3) Tính **`is_plank_arm_propped`** (6 điều kiện đồng thời phát hiện chống tay thẳng đứng plank/hít đất/burpee). |
+| `extract_frame_sample(kpts, ...)` | Tạo `FramePoseSample`: (1) Đánh dấu `is_noisy_or_occluded` dựa trên `mean_conf_valid` (trên các khớp *nhìn thấy*, nên người bị khuất chân vẫn được giữ lại); (2) Tính **`torso_angle` trực tiếp trong không gian pixel không cắt biên** (`_matched_segment_pair(kpts_xy, ...)`, vẫn giữ `torso_dy = dy_px / h_px` và không đổi `normalize_frame`/`build_features` cho NN bit-exact parity) để tư thế nằm bẹp cực rộng (`w_px / h_px > 5.0`) không bị méo dựng đứng do kẹp `aspect <= 5.0`, cùng góc đùi, cẳng chân, chân tổng hợp, đường vai (`sh_span >= 0.15*scale`), đầu–vai (`head_sh`, đòi đủ cả 2 vai); (3) Tính **`is_plank_arm_propped`** (7 điều kiện đồng thời phát hiện chống tay thẳng đứng plank/hít đất/burpee, gồm cả chặn sàn tỷ lệ **`arm_dy >= 0.20 * scale_px`** để nạn nhân nằm gục đặt tay gần ngực không bị chặn nhầm). |
 | `_smooth_scalar_series(values, valid_flags, timestamps, half_w, max_gap_seconds, endpoint_active_motion)` | **Bộ lọc trung vị 3 điểm không trễ (0-lag):** Điểm giữa dùng median lân cận trong khoảng `max_gap_seconds` (triệt 100% spike 1 frame, bảo toàn ramp đơn điệu); điểm cuối mới nhất giữ nguyên nếu cùng chiều và có đà (`|d1| >= 0.25*|d2|`) hoặc `endpoint_active_motion=True`, ngược lại kẹp về median để chặn nhiễu đột biến từ trạng thái đứng yên. |
 | `compute_window_kinematics(samples, engineered_window, sustained_lag_steps=4, recent_tail_steps=5, max_gap_seconds=1.0)` | Tính `WindowKinematics`: (1) Tự điều chỉnh `lag` theo `dt` thực (ổn định kể cả `< 4 FPS`); (2) Quét `had_non_horizontal_prior` kiểm tra trước đó có tư thế không nằm ngang không (chặn trở mình trên giường); (3) Làm mượt 4 chuỗi góc/aspect và 11 khớp lõi (chặn teleport ở endpoint); (4) Tính vận tốc **chỉ trên các khớp đồng thời visible ở cả 2 thời điểm** chuẩn hóa về nhịp 15 Hz (`eff_lag = max(dt*15, 1)`), khử ngoại lai đầu (`hd_vel > 2.5*sh_vel`), chỉ tính tốc độ xoay thân chiều dương (`dangle > 0`, bỏ qua động tác đứng dậy), và tính tốc độ aspect nén chính xác bằng $\frac{\arctan(a_i) - \arctan(a_p)}{\text{eff\_lag}}$. |
 
 ---
 
-### 2.3 `model.py` (997 dòng) — 3 Kiến trúc Deep Learning & Safe PyTorch Loader
+### 2.3 `model.py` (1.021 dòng) — 3 Kiến trúc Deep Learning & Safe PyTorch Loader
 
 **Vai trò:** Định nghĩa cả 3 kiến trúc mạng nơ-ron chuỗi thời gian (`ImprovedBiLSTM`, `STGCNFallNet`, `SkeletonTransformerFallNet`), bộ trích xuất đa luồng `SkeletonStreamExtractor`, tiện ích tính saliency khớp nhanh cho HUD và bộ nạp checkpoint PyTorch an toàn (`FallBiLSTMClassifier`).
 
@@ -187,13 +187,13 @@ Khi câu hỏi vấn đáp là **"Hãy mô tả luồng dữ liệu đi qua các
 8. **`SkeletonTransformerFallNet(nn.Module)`:** `SkeletonStreamExtractor` → `flat (176)` → Dual-Scale Conv1d Stem (`k=3` ∥ `k=5`, `d_model=160`) + `pos_emb` → 4 khối `_PreNormTransformerBlock` → Temporal Attention + Max Pool (`320`) → `head (320→128→1)`.
 9. **`CheckpointMetadata(frozen=True)`:** 15 trường metadata (`mean`, `std`, `threshold`, `seq_len`, `frame_stride`, `raw_dim`, `feature_dim`, `pose_model`, `feature_schema`, `cfg`, `test_metrics`, `temperature`, `model_type`, `is_ensemble`, `num_members`).
 10. **`FallBiLSTMClassifier`:** Wrapper suy luận PyTorch hỗ trợ cả single model lẫn **Heterogeneous Ensemble** (mỗi thành viên có thể khác kiến trúc, khác `mean/std`, khác `temperature` và `weight`, kèm guard chặn trọng số `NaN`). Các phương thức:
-    - `__init__`: nạp an toàn `weights_only=True`, kiểm tra chặt chẽ mọi metadata, tính trước hệ số biến đổi affine per-member `(_member_scales, _member_shifts)`.
+    - `__init__`: nạp an toàn `weights_only=True`, kiểm tra chặt chẽ mọi metadata, **xác thực nghiêm ngặt `mean`/`std` từng thành viên ensemble** (đúng kích thước `(feature_dim,)`, hữu hạn, `std >= 0`, lùi sạch về `mean`/`std` cấp đỉnh khi `None` để không bao giờ đầu độc `scale_k`/`shift_k` bằng `NaN`), và tính trước hệ số biến đổi affine per-member `(_member_scales, _member_shifts)`.
     - `_prepare_batch_array(x_standardized)`: nhận 2D hoặc 3D, sanitize NaN/Inf.
     - `predict_with_explanation(x_standardized)` & `predict_standardized_batch(x_standardized)` (`@torch.inference_mode()`): chạy forward tất cả thành viên, tổng hợp có trọng số xác suất sau Temperature Scaling $\sum_k w_k \sigma(\text{logit}_k / T_k)$, trọng số attention $\sum_k w_k \alpha_k$, và `compute_fast_joint_importance()`.
 
 ---
 
-### 2.4 `edge_runtime.py` (1.015 dòng) — ONNX, TensorRT & 2-Stage Adaptive Cascade + Auto-MPS
+### 2.4 `edge_runtime.py` (1.242 dòng) — ONNX, TensorRT & 2-Stage Adaptive Cascade + Auto-MPS
 
 **Vai trò:** Cung cấp giao diện suy luận đồng nhất (`.meta`, `.backend_name`, `.predict_standardized_batch`, `.predict_with_explanation`) cho mọi backend biên (PyTorch, ONNX Runtime, TensorRT) và hiện thực hóa kiến trúc mặc định **All-in-One 2-Stage Adaptive Cascade + Auto-MPS**.
 
@@ -202,24 +202,28 @@ Khi câu hỏi vấn đáp là **"Hãy mô tả luồng dữ liệu đi qua các
 | :--- | :--- |
 | `_mps_available()` / `_is_v4_checkpoint(path)` | Kiểm tra Apple Silicon MPS sẵn sàng; xác nhận file là artifact v4 nằm trong thư mục `models/v4/`. |
 | `metadata_sidecar_path(model_path)` | Trả đường dẫn `<stem>.meta.json` tương ứng với file `.onnx`/`.engine`. |
-| `_parse_edge_metadata(...)` | Phân tích và kiểm tra tính hợp lệ (finite, `std >= 1e-6`, `threshold ∈ (0, 1)`) để tạo `CheckpointMetadata` và `proj_feature_weights`. |
+| `_resolve_named_io_outputs(output_names, output_shapes)` | Ánh xạ tường minh cặp đầu ra `("probs", "attn_weights")` theo tên chuẩn (kèm fallback theo rank 1D/2D) cho cả ONNX và TensorRT, đảm bảo không bao giờ tráo nhầm buffer xác suất và attention khi thứ tự binding thay đổi. |
+| `_parse_edge_metadata(...)` | Phân tích và kiểm định chặt metadata (`feature_dim >= 1`, `raw_dim >= 1`, `seq_len >= 1`, `frame_stride >= 1`, `mean`/`std` hữu hạn & `std >= 0` trước khi kẹp `>= 1e-6`, `temperature > 0`, `threshold ∈ (0, 1)`, tự khôi phục `proj_feature_weights` đồng nhất nếu sai shape/không hữu hạn) để tạo `CheckpointMetadata` và `proj_feature_weights`. |
 | `_load_sidecar_or_embedded_metadata(model_path, ort_session)` | Đọc metadata ưu tiên từ file `.meta.json` sidecar, nếu thiếu thì bóc từ thuộc tính `fall_meta_json` nhúng bên trong file `.onnx`. |
-| `load_fall_classifier(checkpoint_path, device, backend, override_*)` | Factory thống nhất: tự suy backend từ đuôi file (`.onnx`, `.engine/.trt/.plan`, `.pt`); nếu truyền `.pt` nhưng yêu cầu `--backend onnx/tensorrt` thì tự dò file sibling tương ứng. |
-| `load_all_in_one_classifier(device, backend, gate_threshold=0.20, mps_batch_threshold=3, ...)` | Factory cho profile mặc định `auto`: nạp Stage 1 (`fast`: ST-GCN v4) và Stage 2 (`accurate`: Hetero Ensemble 9 models) vào `AdaptiveCascadeFallClassifier`, tự tìm file `.pt` cho lazy Auto-MPS (tắt MPS nếu người dùng ép `--device cpu/cuda`). Nếu thiếu trọng số v4 thì lùi mượt về `fall_bilstm_v2.pt`. |
+| `load_fall_classifier(checkpoint_path, device, backend, override_*)` | Factory thống nhất: tự suy backend từ đuôi file (`.onnx`, `.engine/.trt/.plan`, `.pt`); tự phân giải file sibling `.pt` khi yêu cầu `--backend pytorch` kèm đường dẫn `.onnx/.engine/.trt/.plan`, và tìm đủ bộ sibling `(".engine", ".trt", ".plan")` khi yêu cầu `--backend tensorrt`. |
+| `load_all_in_one_classifier(device, backend, gate_threshold=0.20, mps_batch_threshold=3, ...)` | Factory cho profile mặc định `auto`: nạp Stage 1 (`fast`: ST-GCN v4) và Stage 2 (`accurate`: Hetero Ensemble 9 models) vào `AdaptiveCascadeFallClassifier`, tự tìm file `.pt` cho lazy Auto-MPS (tắt MPS nếu người dùng ép `--device cpu/cuda`). Nếu thiếu trọng số v4 thì lùi mượt về `fall_bilstm_v2.pt` (nhận diện đủ sibling `.engine/.trt/.plan` khi dùng TensorRT). |
 
 #### 3 Class suy luận biên
 1. **`OnnxFallClassifier`:**
    - Chọn Execution Provider (`CUDAExecutionProvider` khi có CUDA, tùy chọn `CoreMLExecutionProvider`, cuối cùng luôn có `CPUExecutionProvider`). Tối ưu `SessionOptions` (`ORT_ENABLE_ALL`, `inter_op=1`, `intra_op=min(4, cpu//2)` để tránh tranh chấp thread trên mạng chuỗi nhỏ).
+   - Dùng `_resolve_named_io_outputs` để ghim đúng tensor `"probs"` / `"attn_weights"` và **kiểm định kích thước tĩnh `seq_len`/`feature_dim`** ngay lúc `__init__` lẫn `_prepare_batch` (báo lỗi rõ ràng nếu truyền `override_seq_len` lệch với file ONNX xuất tĩnh).
    - `predict_standardized_batch` chỉ yêu cầu đầu ra `[probs]` (nhanh hơn); `predict_with_explanation` lấy đủ `[probs, attn_weights]` rồi tính `compute_fast_joint_importance`.
 2. **`TensorRTFallClassifier`:**
-   - Giải mã `.engine` vào CUDA context và private `torch.cuda.Stream()`.
-   - Hỗ trợ đồng thời **TensorRT 10.x (`execute_async_v3` + `set_tensor_address`)** và **TensorRT 8.x/9.x (`execute_async_v2` + `bindings`)**.
+   - Giải mã `.engine`/`.trt`/`.plan` vào CUDA context và private `torch.cuda.Stream()`.
+   - Hỗ trợ đồng thời **TensorRT 10.x (`execute_async_v3` + `set_tensor_address`)** và **TensorRT 8.x/9.x (`execute_async_v2` + ánh xạ `binding_is_input`/`get_binding_index`)**, định danh đầu ra qua `_resolve_named_io_outputs` và kiểm định kích thước tĩnh `seq_len`/`feature_dim`.
+   - **An toàn lô & số học:** `_run_trt` tự động chia nhỏ batch lớn vượt `_profile_max_batch` qua `_run_trt_chunk`, và làm sạch `attn` trả về bằng `np.nan_to_num` trước khi tính saliency khớp.
    - **Điểm tinh tế đồng bộ CUDA:** Bắt buộc lấy `caller_stream = torch.cuda.current_stream()` **trước** khi vào `with torch.cuda.stream(self._stream):` rồi gọi `self._stream.wait_stream(caller_stream)` để đảm bảo dữ liệu copy lên GPU đã xong trước khi TensorRT chạy.
 3. **`AdaptiveCascadeFallClassifier`:**
+   - **Đồng bộ override & kẹp cổng an toàn (`__init__`):** Xác thực và áp dụng `override_threshold`, `override_seq_len`, `override_frame_stride` lên `self.meta` qua `dataclasses.replace`, đồng thời **kẹp `self.gate_threshold <= self.meta.threshold`** để mẫu dừng tại Stage 1 không bao giờ vượt qua `meta.threshold` mà bỏ qua thẩm định Stage 2 (ví dụ khi người dùng đặt `--threshold < 0.20`).
    - **Biến đổi Affine chính xác (`_to_fast_standardized`):** Đầu vào từ `anti_adl.py` được chuẩn hóa theo thống kê của Stage 2 (`accurate_clf`). Trước khi đưa vào Stage 1 (`fast_clf`), nhân với `re_scale = acc_std / fast_std` và cộng `re_shift = (acc_mean - fast_mean) / fast_std` (sai số ~`2.38e-7`; bỏ qua zero-copy nếu 2 bộ thống kê trùng nhau).
    - **Cơ chế leo thang (`predict_standardized_batch`, `predict_with_explanation`):**
      1. Chạy `fast_clf` (ST-GCN ~3.15 ms) trên toàn bộ batch `(N, T, F)`.
-     2. Tìm chỉ số nghi ngờ `esc_idx = flatnonzero(p_fast >= gate_threshold)` (`0.20`).
+     2. Tìm chỉ số nghi ngờ `esc_idx = flatnonzero(p_fast >= gate_threshold)` (mặc định `0.20`, kẹp `<= meta.threshold`).
      3. Nếu `len(esc_idx) == 0` → trả ngay kết quả Stage 1 (tiết kiệm >90% chi phí).
      4. Ngược lại gọi `_run_stage2_probs` / `_run_stage2_with_explanation` **chỉ trên lát `x_acc[esc_idx]`** rồi ghi đè vào mảng kết quả Stage 1.
    - **Lazy Auto-MPS (`_get_mps_classifier`, `_to_mps_standardized`):** Khi `len(esc_idx) >= mps_batch_threshold (3)` trên máy Mac có MPS và tồn tại `fall_v4_hetero_ensemble.pt`, nạp lười 1 lần `FallBiLSTMClassifier(device="mps")` (chuyển `backend_name` sang `cascade-onnx+mps`, nhanh gấp `1.90×`); nếu có bất kỳ lỗi runtime nào thì tự ghi cờ `_mps_load_failed = True` và lùi êm về ONNX CPU.
@@ -227,7 +231,7 @@ Khi câu hỏi vấn đáp là **"Hãy mô tả luồng dữ liệu đi qua các
 
 ---
 
-### 2.5 `anti_adl.py` (3.326 dòng) — Máy Trạng thái Đa người, Anti-ADL 3 Tầng & 4 Nhánh Phát hiện
+### 2.5 `anti_adl.py` (3.504 dòng) — Máy Trạng thái Đa người, Anti-ADL 3 Tầng & 4 Nhánh Phát hiện
 
 **Vai trò:** Trái tim ra quyết định của toàn hệ thống. File này quản lý bộ đệm trượt theo từng người, lấy mẫu lại chuẩn 15.0 Hz, gọi suy luận AI theo batch, nối lại ID ByteTrack bị đứt và điều phối đồng thời **4 nhánh phát hiện té ngã**:
 - **Nhánh 1 (`FALL`):** Mạng AI (v4 Cascade/Ensemble) + Bộ lọc Anti-ADL 3 tầng.
@@ -244,78 +248,80 @@ Khi câu hỏi vấn đáp là **"Hãy mô tả luồng dữ liệu đi qua các
 6. **`PersonTrackState`:** Toàn bộ trí nhớ của 1 người đang được bám vết: hàng đợi `samples (maxlen=30)`, `plunge_samples (maxlen=90)`, 3 chiều cao chuẩn (`ref_standing_h_px`, `ref_upper_h_px`, `initial_ref_h_px`), bộ đếm Anti-ADL (`consecutive_pos_windows`, `verifying_post_impact`, `post_impact_horizontal_hits`, `calm_upright_streak`, `calm_horizontal_streak`, `had_calm_sleeper_overlap`), và trạng thái Nhánh 4A (`last_high_speed_mono`, `peak_approach_speed_h_s/px_s`, `peak_approach_vec_xy`, `pre_crash_upper_y/bot_y/ref_h_px`, `calm_upright_streak_s`, `crash_collapse_onset_mono/hits/last_bbox/reason`).
    - Phương thức **`build_raw_window()`:** Ghép `samples` thành mảng `(30, 52)`; nếu mới có `3..29` bước thì **lặp lại frame đầu tiên về bên trái (left-pad)** để vận tốc khởi đầu bằng 0 mượt mà, không tạo bước nhảy giả.
 
-#### Giải thích chi tiết TẤT CẢ 21 phương thức của `MultiPersonFallTracker`
+#### Giải thích chi tiết TẤT CẢ 22 phương thức của `MultiPersonFallTracker`
 
 ##### A. Nhóm Đồng hồ, Quản lý ID & Chiều cao chuẩn
-1. **`__init__(...)`:** Thiết lập cấu hình, lấy `seq_len`/`frame_stride`/`threshold` từ `classifier.meta`, `min_warmup = min(max(2, min_warmup_steps), seq_len)` (mặc định `3`), và khởi tạo các bộ nhớ giới hạn kích thước cho vận hành 24/7 (`tracks`, `_evicted_canonical_pids ≤ 4096`, `_calm_sleeper_zones`, `_recent_upright_appearances ≤ 8192`, `_recent_confirmed_falls ≤ 64`, `active_vanished_markers ≤ 64`).
+1. **`__init__(...)`:** Thiết lập cấu hình, lấy `seq_len`/`frame_stride`/`threshold` từ `classifier.meta`, `min_warmup = min(max(2, min_warmup_steps), seq_len)` (mặc định `3`), và khởi tạo các bộ nhớ giới hạn kích thước cho vận hành 24/7 (`tracks`, `_evicted_canonical_pids ≤ 4096`, `_calm_sleeper_zones`, `_recent_upright_appearances ≤ 8192`, `_recent_confirmed_falls ≤ 64`, `active_vanished_markers ≤ 64`, `_fast_dt_hist maxlen=120`).
 2. **`_normalize_monotonic_clock(now_mono)`:**
-   - **Lùi đồng hồ (`dt_raw < 0`):** Reset sạch toàn bộ track và bộ đệm để tránh kẹt thời gian âm.
-   - **Chống burst catch-up RTSP:** Học chu kỳ khung danh định `_nominal_frame_dt` từ trung vị 15 khung ổn định (`std/med < 0.15`); nếu bộ giải mã xả burst với `dt_raw < 0.75 * nom`, kẹp `dt_eff = nom` để tốc độ động tác chậm không bị chia cho `dt` siêu nhỏ gây nổ vận tốc giả.
-3. **`_allocate_canonical_pid(raw_pid)`:** Cấp ID chính tắc đơn điệu tăng, không bao giờ tái sử dụng ID đang hoạt động hoặc ID vừa bị xóa trong vòng `300s` (`_evicted_canonical_pids`) — ngăn người mới bước vào bị dính nhầm cooldown 60s Telegram của người cũ.
-4. **`_matches_displaced_calm_sleeper(person_id, bbox, sample, now_mono)`:** Chặn bẫy **hoán đổi ID người đang ngủ** — nếu 1 người nằm yên `≥ 8` bước bị đánh dấu `displaced=True` (do người đi ngang bị ByteTrack tráo ID với người ngủ), hàm kiểm tra khoảng cách tâm `≤ 0.35` và khoảng cách trung vị 7 khớp neo `[0,5,6,11,12,15,16]` `≤ 0.35` trong `1.5s` để chặn báo giả `"Sleeper crossing swap"`.
-5. **`_update_standing_reference(track, sample)`:** Cập nhật EMA cho:
+   - **Lùi đồng hồ (`dt_raw < 0`):** Reset sạch toàn bộ track, bộ đệm và lịch sử `_fast_dt_hist` để tránh kẹt thời gian âm.
+   - **Chống burst catch-up RTSP & tái khóa chuyển nhịp tăng FPS:** Học chu kỳ khung danh định `_nominal_frame_dt` từ trung vị 15 khung ổn định (`std/med < 0.15`); nếu bộ giải mã xả burst với `dt_raw < 0.75 * nom`, kẹp `dt_eff = nom` để tốc độ động tác chậm không bị nổ vận tốc giả. Nếu nhịp nhanh duy trì ổn định dài hạn (`_fast_dt_hist ≥ 120` khung liên tiếp & `_fast_dt_span_s ≥ 3.0s`, `std/med < 0.15`, ví dụ camera chuyển từ `15 → 30 FPS`), tự tái khóa `_nominal_frame_dt` sang nhịp mới thay vì kẹt tốc độ 2× vĩnh viễn.
+3. **`_eff_to_raw_mono(eff_t, eff_mono, raw_mono)` *(static)*:** Ánh xạ mốc thời gian nội bộ `_eff_mono` về lại miền đồng hồ `now_mono` gốc của caller (`raw_mono - (eff_mono - eff_t)`) khi truy vấn `scene_guard.is_occluded_by_moving_vehicle` và xuất `FallConfirmationEvent.onset_mono` (Nhánh 2/3/4A), đảm bảo ảnh cứu hộ `PreEventFrameBuffer` và kiểm tra xe chạy ngang luôn đồng bộ kể cả sau RTSP burst.
+4. **`_allocate_canonical_pid(raw_pid)`:** Cấp ID chính tắc đơn điệu tăng, không bao giờ tái sử dụng ID đang hoạt động hoặc ID vừa bị xóa trong vòng `300s` (`_evicted_canonical_pids`) — ngăn người mới bước vào bị dính nhầm cooldown 60s Telegram của người cũ.
+5. **`_matches_displaced_calm_sleeper(person_id, bbox, sample, now_mono)`:** Chặn bẫy **hoán đổi ID người đang ngủ** — nếu 1 người nằm yên `≥ 8` bước bị đánh dấu `displaced=True` (do người đi ngang bị ByteTrack tráo ID hoặc làm rơi/gộp track người ngủ), hàm kiểm tra khoảng cách tâm `≤ 0.35` và khoảng cách trung vị 7 khớp neo `[0,5,6,11,12,15,16]` `≤ 0.35` trong `1.5s` để chặn báo giả `"Sleeper crossing swap"`.
+6. **`_update_standing_reference(track, sample)`:** Cập nhật EMA cho:
    - `ref_standing_h_px` (khi đứng thẳng toàn thân: `leg_angle < 0.40`, `leg_dy_ratio ≥ 0.42`, đùi không nằm ngang, `aspect < 0.65`, `torso_angle < 0.25`, `torso_dy > 0.25`). Dùng `alpha = 0.45` khi đổi độ sâu `> 20%` (đi lại gần/xa camera), ngược lại `0.15`.
    - `ref_upper_h_px` (khi ngồi thẳng hoặc bị che chân: `torso_angle < 0.25`, `torso_dy > 0.32`, `aspect < 1.15`).
 
 ##### B. Nhóm Hình học & Máy trạng thái Anti-ADL 3 Tầng (Nhánh 1)
-6. **`_is_horizontal_posture(sample, track)`:** Phân loại tư thế nằm sàn thật sự theo chuỗi luật chặt chẽ:
+7. **`_is_horizontal_posture(sample, track)`:** Phân loại tư thế nằm sàn thật sự theo chuỗi luật chặt chẽ:
    - Loại ngay nếu `is_noisy_or_occluded` hoặc **`is_plank_arm_propped`** (chống đẩy/plank).
    - **Chấp nhận sớm — Ngã dọc trục 3D đồng phẳng (*Collinear 3D Axial Fall*):** Bắt ca ngã thẳng về phía/xa camera (`h/ref ≤ 0.60`, `aspect ≥ 0.90`, `torso_dy*h_ratio ≤ 0.18`, góc thân và chân gần trùng `|torso - leg| ≤ 0.30` & `|thigh - shin| ≤ 0.30` — điều không thể có khi quỳ/ngồi).
    - **Luật loại 0 (Chống ngồi/quỳ/cúi/gục bàn):** Loại nếu chân đứng (`leg_angle < 0.65`, `leg_dy ≥ 0.42`, `leg_dy_scale ≥ 0.38` trừ khi bị co mạnh `≤ 0.46H`), đùi dựng đứng (quỳ gối/lau sàn: `thigh_angle < 0.55`), hoặc cẳng chân dựng đứng (ngủ gục bàn/yoga gập người: `shin_angle < 0.55`).
    - **Luật 0b (Mất thân — webcam nửa trên):** Chấp nhận ngã ngang (`0.82 ≤ head_sh ≤ 2.35 & sh_line ≥ 0.85`) hoặc gục sâu (`head_sh ≥ 2.35, head_below_sh ≥ 0.30, aspect ≥ 1.90`); loại vai ngang bằng (`sh_line < 0.55`, chặn chống cằm/bước ra mép dưới).
    - **Luật 0c (Chống ngả sofa/ngồi xổm buộc dây giày):** Nếu `torso < 1.15` mà `torso_dy > 0.25`, loại trừ khi chân nằm bẹt sàn (`leg ≥ 1.43`) hoặc đầu gục hẳn (`head_sh ≥ 1.35`).
    - **3 Luật chấp nhận chính:** (1) Thân rộng nằm ngang `aspect ≥ 1.05` kèm `torso ≥ 0.82` (hoặc `≥ 0.40 & torso_dy ≤ 0.25` — chặn vươn tay chữ Y); (2) Nghiêng mạnh `torso ≥ 1.00` kèm `aspect ≥ 0.78` (hoặc ngã lộn ngược camera trần `torso ≥ 1.85, torso_dy ≤ -0.15`); (3) Co rút nằm sàn `h/ref ≤ 0.55, aspect ≥ 0.75`.
-7. **`_is_upright_posture(sample, track)`:** Nhận diện tư thế đứng/ngồi thẳng (gồm 4 nhánh: đứng chuẩn `aspect < 0.80`, đứng dang tay/ngồi thẳng `aspect < 1.50`, người già lưng còng `torso < 0.70` trên chân thẳng đứng, và webcam nửa trên `head_sh < 0.45`), có khóa bảo vệ không bao giờ gắn nhầm ca đang ngã dọc trục (`h/ref ≤ 0.70, torso_dy ≤ 0.30`) là đứng thẳng.
-8. **`_has_rapid_fall_kinematics(kin, sample)`:** **Tầng 1 Anti-ADL** — Kiểm tra xung động học nhanh ở đuôi cửa sổ:
+8. **`_is_upright_posture(sample, track)`:** Nhận diện tư thế đứng/ngồi thẳng (gồm 4 nhánh: đứng chuẩn `aspect < 0.80` — khi khuất thân `not torso_ok`, **loại thẳng chân nằm ngang `leg_angle ≥ 0.65` và vai nghiêng ngang `sh_line_angle ≥ 0.55`**, bắt buộc có bằng chứng thẳng đứng dương như `head_sh < 0.55`, `sh_line < 0.40` hoặc chân đứng `leg_angle < 0.55 & leg_dy_ratio ≥ 0.42`; đứng dang tay/ngồi thẳng `aspect < 1.50`; người già lưng còng `torso < 0.70` trên chân thẳng đứng; và webcam nửa trên `head_sh < 0.45`), có khóa bảo vệ không bao giờ gắn nhầm ca đang ngã dọc trục (`h/ref ≤ 0.70, torso_dy ≤ 0.30`) là đứng thẳng.
+9. **`_has_rapid_fall_kinematics(kin, sample)`:** **Tầng 1 Anti-ADL** — Kiểm tra xung động học nhanh ở đuôi cửa sổ:
    - *Lối tắt ngã lăn từ trên giường xuống sàn:* `non_rigid_tumble` (góc đổi `≥ 0.08` hoặc aspect đổi `≥ 0.15`, chặn rung camera) + rơi xuống mạnh (`recent_downward ≥ 0.14`, hông rơi `≥ 0.11`).
    - *Yêu cầu chuẩn:* Phải từng ở tư thế không nằm ngang (`had_non_horizontal_prior`), hông phải thực sự di chuyển đi xuống (`hip_vel ≥ 0.015`, `hip_down ≥ 0.0085` — chặn xoay ghế/đứng dậy/gập bàn), vận tốc lõi `≥ 0.085` VÀ (`torso_angle_rate ≥ 0.085` HOẶC `damped_aspect_rate ≥ 0.070 & raw ≥ 0.100`).
-9. **`_update_track_decision(track, prob, sample, kin, now_mono, now_wall)`:** Tiến bước **Máy trạng thái Anti-ADL 3 tầng**:
-   - Duy trì `last_impulse_time` (trí nhớ `2.0s`), vùng `_calm_sleeper_zones` (chặn tráo ID người ngủ).
-   - **Nếu đã `fall_confirmed`:** Chờ ít nhất `4.0s` và `8` bước đứng thẳng liên tiếp (`recovery_upright_steps`) mới reset về `NORMAL ("Recovered")`.
-   - **Tầng 3 (`verifying_post_impact`):** Đếm số bước nằm ngang sau va chạm; đạt **`≥ 3` bước nằm ngang** trong tối đa `6` bước (mở rộng động lên `9` bước nếu đang nằm ngang ở bước cuối) → **XÁC NHẬN `FALL`**! Nếu đứng thẳng `≥ 2` bước liên tiếp hoặc hết hạn → hủy về `ADL_SUPPRESSED ("Upright post-motion")`.
-   - **Tầng 1 & 2 (Giám sát thường):** Khi `prob >= threshold`: nếu có `recent_rapid_impulse` → tăng `consecutive_pos_windows`; đạt **`3` cửa sổ dương liên tiếp** thì chuyển sang `verifying_post_impact` (nếu đã nằm bệt liên tục `≥ 6` bước sau xung thì xác nhận ngay!). Nếu không có xung nhanh → chặn về `ADL_SUPPRESSED ("Slow transition")`. Khi `prob < threshold`: nếu đứng yên `≥ 2` bước thì xóa `last_impulse_time` để xung ngồi nhanh trước đó không rò sang lần nằm chậm sau này.
+10. **`_update_track_decision(track, prob, sample, kin, now_mono, now_wall)`:** Tiến bước **Máy trạng thái Anti-ADL 3 tầng**:
+    - Duy trì `last_impulse_time` (trí nhớ `2.0s`), vùng `_calm_sleeper_zones` (chặn tráo ID người ngủ), và reset `post_impulse_horiz_streak = 0` ngay khi không còn thỏa đồng thời `is_horizontal and recent_rapid_impulse`.
+    - **Nếu đã `fall_confirmed`:** Chờ ít nhất `4.0s` và `8` bước đứng thẳng liên tiếp (`recovery_upright_steps`) mới reset về `NORMAL ("Recovered")`.
+    - **Tầng 3 (`verifying_post_impact`):** Đếm số bước nằm ngang sau va chạm; đạt **`≥ 3` bước nằm ngang** trong cửa sổ cơ sở `6` bước — **giữ mở rộng động `max_verif_steps` (tối đa `window + min_hits = 9` bước) miễn là `is_horizontal or post_impact_horizontal_hits > 0`** để vượt qua 1 nhịp rung khớp — → **XÁC NHẬN `FALL`**! Nếu đứng thẳng `≥ 2` bước liên tiếp (`post_impact_upright_streak >= 2`) hoặc hết hạn → hủy về `ADL_SUPPRESSED ("Upright post-motion")`.
+    - **Tầng 1 & 2 (Giám sát thường):** Khi `prob >= threshold`: nếu có `recent_rapid_impulse` → tăng `consecutive_pos_windows`; đạt **`3` cửa sổ dương liên tiếp** thì chuyển sang `verifying_post_impact` (nếu đã nằm bệt liên tục `≥ 6` bước sau xung thì xác nhận ngay!). Nếu không có xung nhanh → chặn về `ADL_SUPPRESSED ("Slow transition")`. Khi `prob < threshold`: nếu đứng yên `≥ 2` bước thì xóa `last_impulse_time` để xung ngồi nhanh trước đó không rò sang lần nằm chậm sau này.
 
 ##### C. Nhóm Nối lại ID đứt & Phục hồi Ngã mờ chuyển động
-10. **`_try_relink_switched_track(...)`:** Nối lại track cũ bị ByteTrack cắt ID:
+11. **`_try_relink_switched_track(...)`:** Nối lại track cũ bị ByteTrack cắt ID:
+    - Tính khoảng thời gian hợp lệ **`valid_dt` từ `last_valid_sample` (fallback `samples[-1]`)** thay vì `last_seen_time` vốn bị khung nhiễu đẩy lên, giúp tính đúng tốc độ xoay góc/khoảng cách khớp qua đoạn mờ chuyển động.
     - **3 Khóa chống người đứng cạnh (Bystander) cướp ID:** Cấm người đang đứng thẳng chiếm track đang `fall_confirmed`/`verifying`/có `crash_collapse_onset`, track vừa nằm ngang (`aspect ≥ 1.20`) trong `< 0.85s`, hoặc track đang ngã bị lệch kích thước/khoảng cách.
-    - **Path A (`dt ≤ 1.0s` — Đổi ID ngắn hạn):** Có khóa **Unphysical Snap** (loại nếu góc thân nhảy `≥ 0.70 rad` với tốc độ `≥ 6.0 rad/s` trong `< 0.25s`, chặn người chăm sóc bước tránh làm lộ người nằm sẵn); so khớp theo `scale_ratio`, `containment`, khoảng cách tâm và trung vị 7 khớp neo.
-    - **Path B (`0.20s ≤ dt ≤ 3.50s` — Phục hồi ngã mờ chuyển động / che khuất ngắn):** Cho phép nối lại người xuất hiện ở tư thế nằm sụp (`h ≤ 0.65 * ref`, `aspect ≥ 0.85` hoặc ngã lộn ngược) với track trước đó đã có dấu hiệu ngã (`verifying`, `crash_collapse_onset`, tốc độ va chạm cao, `consec ≥ 1` nghiêng nặng, hoặc rơi tự do); nếu chưa xác nhận thì chốt `last_impulse_time` và mở cửa sổ xác minh nằm ngang mới.
+    - **Path A (`dt ≤ 1.0s` — Đổi ID ngắn hạn):** Có khóa **Unphysical Snap** dùng `valid_dt` (loại nếu góc thân nhảy `≥ 0.70 rad` với tốc độ `≥ 6.0 rad/s` trong `< 0.25s`, chặn người chăm sóc bước tránh làm lộ người nằm sẵn); so khớp theo `scale_ratio`, `containment`, khoảng cách tâm và trung vị 7 khớp neo.
+    - **Path B (`max(dt, valid_dt) ≥ 0.20s` và `dt ≤ 3.50s` — Phục hồi ngã mờ chuyển động / che khuất ngắn):** Cho phép nối lại người xuất hiện ở tư thế nằm sụp (`h ≤ 0.65 * ref`, `aspect ≥ 0.85` hoặc ngã lộn ngược) với track trước đó đã có dấu hiệu ngã (`verifying`, `crash_collapse_onset`, tốc độ va chạm cao, `consec ≥ 1` nghiêng nặng, hoặc rơi tự do); nếu chưa xác nhận thì chốt `last_impulse_time` và mở cửa sổ xác minh nằm ngang mới.
 
 ##### D. Nhóm Nhánh 4A — Tai nạn Tốc độ cao Ngã Sụp trực diện (`FALL`)
-11. **`_record_plunge_point` / `_record_confirmed_fall` / `_has_nearby_confirmed_fall`:** Ghi mẫu tốc độ gốc vào `plunge_samples` (tự khởi tạo `initial_ref_h_px`), và ghi/kiểm tra lịch sử fall gần đây trong bán kính `1.5 * ref_h` và `6.0s` để khử trùng lặp khi 1 nạn nhân bị tách thành 2 hộp.
-12. **`_try_handoff_colocated_approach(...)`:** Khi ByteTrack đẻ ra 1 hộp trùng (`IoU ≥ 0.50`, `scale_ratio ≥ 0.75`, khớp trung vị `≤ 0.25`) ngay cạnh track đang lao tốc độ cao (`≥ 1.40 H/s`), chuyển giao **chỉ duy nhất ký ức vận tốc tiếp cận** sang hộp mới (không copy ID hay trạng thái xác nhận) để nếu hộp mới thay thế hộp cũ sau cú đâm thì Nhánh 4A vẫn đủ động năng.
-13. **`_update_approach_kinematics(track, sample, bbox, eff_mono)`:** Chạy trên **mọi khung hợp lệ trước khi qua Rider guard**:
-    - Cập nhật neo chiều cao/vị trí đầu/chân lúc đang thẳng người (`pre_crash_ref_h_px`, `pre_crash_upper_y`, `pre_crash_bot_y`).
+12. **`_record_plunge_point` / `_record_confirmed_fall` / `_has_nearby_confirmed_fall`:** Ghi mẫu tốc độ gốc vào `plunge_samples` (tự khởi tạo `initial_ref_h_px`), và ghi/kiểm tra lịch sử fall gần đây trong bán kính `1.5 * ref_h` và `6.0s` để khử trùng lặp khi 1 nạn nhân bị tách thành 2 hộp.
+13. **`_try_handoff_colocated_approach(...)`:** Khi ByteTrack đẻ ra 1 hộp trùng (`IoU ≥ 0.50`, `scale_ratio ≥ 0.75`, khớp trung vị `≤ 0.25`) ngay cạnh track đang lao tốc độ cao (`≥ 1.40 H/s`), chuyển giao **chỉ duy nhất ký ức vận tốc tiếp cận** sang hộp mới (không copy ID hay trạng thái xác nhận) để nếu hộp mới thay thế hộp cũ sau cú đâm thì Nhánh 4A vẫn đủ động năng.
+14. **`_update_approach_kinematics(track, sample, bbox, eff_mono)`:** Chạy trên **mọi khung hợp lệ trước khi qua Rider guard**:
+    - Làm mới neo chiều cao/đầu/chân (`pre_crash_ref_h_px`, `pre_crash_upper_y`, `pre_crash_bot_y`) cho người đi/lái thẳng ổn định (`_is_clean_approach_pt`: `aspect < 1.15`, `torso_angle < 0.60`, chống cúi tại chỗ), và cho phép **thích nghi chiều cao khi đi xa dần (`depth_moved_away` + đồng bộ cửa reset bình tĩnh `is_upright_tall`)** sau khi chiều cao lùi sâu `> 25%` phía sau cột/cây.
     - Tính tốc độ tức thời (`dt ∈ [0.065, 0.45]s`) và tốc độ di chuyển liên tục trên chuỗi tư thế thẳng (`0.18–0.65s`, `≥ 3` điểm, góc biến thiên `≤ 0.35 rad`, chặn sụp tại chỗ tự bịa tốc độ); ghi nhận `last_high_speed_mono` và vector vận tốc tiến `peak_approach_vec_xy` khi đạt `≥ 1.40 H/s`.
     - **Khóa xóa khi dừng bình tĩnh (`calm_upright_streak_s ≥ 0.45s` ở `< 0.65 H/s`):** Xóa sạch toàn bộ ký ức tốc độ cao để người vừa đỗ xe rồi cúi kiểm tra lốp không bao giờ báo giả.
-14. **`_evaluate_crash_collapse(track, sample, bbox, eff_mono, now_wall)`:** 6 cổng vật lý đồng thời của Nhánh 4A:
+15. **`_evaluate_crash_collapse(track, sample, bbox, eff_mono, now_wall, raw_mono)`:** 6 cổng vật lý đồng thời của Nhánh 4A:
     - Cổng 1: Hủy ngay nếu đứng thẳng dậy (`h ≥ 0.72H & torso < 0.60`).
     - Cổng 2: Còn ký ức tốc độ cao `≥ 1.40 H/s` trong `3.5s` và không chống tay plank.
     - Cổng 3: **Khựng/bật lùi theo phương tiến** ($v_{\text{fwd}} = \vec{v}_{\text{curr}} \cdot \hat{u}_{\text{approach}} \le 0.45 \cdot v_{\text{peak}}$).
     - Cổng 4: **Tư thế sụp đổ dưới đất** (`h/ref ≤ 0.58`, `aspect ≥ 1.35`, `torso ≥ 0.90 rad`) + loại mọi chân/đùi/cẳng chân đứng thẳng (chặn người cúi cứu nạn nhân).
     - Cổng 5: **Đầu rơi thực sự** (`head_drop ≥ 0.25H` + `leg ≥ 0.90` khi thấy chân; hoặc `head_drop ≥ 0.35H` + `bot_y` sát mặt đường + `torso ≥ 1.05` khi chân bị bánh xe che).
-    - Cổng 6: Nằm gục bền vững **`≥ 0.75s`** (`≥ 2` nhịp) với tốc độ sàn thấp (`≤ 0.65 H/s`) và không trùng fall gần đó → phát `FallConfirmationEvent("FALL")`.
+    - Cổng 6: Nằm gục bền vững **`≥ 0.75s`** (`≥ 2` nhịp) với tốc độ sàn thấp (`≤ 0.65 H/s`) và không trùng fall gần đó → phát `FallConfirmationEvent("FALL")` với `onset_mono` đã ánh xạ qua `_eff_to_raw_mono`.
 
 ##### E. Nhóm Nhánh 2 (`PIT_FALL`) & Nhánh 3 (`OCCLUDED_FALL`) & 4A Mất dấu
-15. **`_is_border_walkout(...)`:** Chặn báo giả khi người đi ra khỏi 4 mép khung hình (`margin = 4%`), nhưng ở mép dưới vẫn cho phép bắt cú rơi bạo lực (`peak_vy ≥ 1.35 H/s`) khởi phát sâu bên trong khung.
-16. **`_has_far_side_reemergence(...)`:** Khóa **Anti-Pass-Behind** cho Nhánh 3B: kiểm tra cả người đang hiện diện lẫn `_recent_upright_appearances` sau `last_seen + 0.10s` xem có ai thẳng đứng xuất hiện quanh hoặc phía bên kia xe tĩnh theo hướng di chuyển không → nếu có thì chứng tỏ người chỉ đi vòng qua sau xe, hủy báo động vĩnh viễn.
-17. **`_smooth_plunge_series(values, timestamps)`:** Bộ lọc trung vị 3 điểm không trễ cho chuỗi `upper_y`, `top_y`, `bot_y`, `h_px` của Nhánh 2 (kiểm xu hướng `0.35s` ở 2 đầu mút để triệt spike 1 frame từ YOLO mà giữ nguyên độ dốc rơi thật).
-18. **`_evaluate_vanished_tracks(...)`:** Kiểm tra từng track vắng mặt:
-    - Chạy **5 khóa chung chống báo giả:** (1) `_is_border_walkout`, (2) vùng `safe_exit` (hầm đi bộ/cầu thang), (3) bị **xe đang chạy** che (`is_occluded_by_moving_vehicle`), (4) **lên cửa cabin xe đỗ** (`is_boarding_parked_vehicle`), (5) có người thẳng đứng xuất hiện lại ngay tại chỗ.
-    - **Nhánh 2 (`PIT_FALL`):** Tìm đỉnh trước sụt `pit_apex_idx = argmin(sm_upper_y)` (cách cuối `≥ 0.08s`) và chuẩn hóa theo chiều cao cục bộ tại hố `local_pit_ref_h`. Yêu cầu rơi thẳng đứng chiếm ưu thế, tốc độ rơi `≥ 1.35 H/s` (`1.1475` trong vùng `hazard`), biến mất `≥ 1.20s` (`0.80s` trong `hazard`), và thỏa 1 trong 3 chế độ con:
+16. **`_is_border_walkout(...)`:** Chặn báo giả khi người đi ra khỏi 4 mép khung hình (`margin = 4%`), nhưng ở mép dưới vẫn cho phép bắt cú rơi bạo lực (`peak_vy ≥ 1.35 H/s`) khởi phát sâu bên trong khung.
+17. **`_has_far_side_reemergence(...)`:** Khóa **Anti-Pass-Behind** cho Nhánh 3B: kiểm tra cả người đang hiện diện lẫn `_recent_upright_appearances` sau `last_seen + 0.10s` xem có ai thẳng đứng xuất hiện quanh hoặc phía bên kia xe tĩnh theo hướng di chuyển không → nếu có thì chứng tỏ người chỉ đi vòng qua sau xe, hủy báo động vĩnh viễn.
+18. **`_smooth_plunge_series(values, timestamps)`:** Bộ lọc trung vị 3 điểm không trễ cho chuỗi `upper_y`, `top_y`, `bot_y`, `h_px` của Nhánh 2 (kiểm xu hướng `0.35s` ở 2 đầu mút để triệt spike 1 frame từ YOLO mà giữ nguyên độ dốc rơi thật).
+19. **`_evaluate_vanished_tracks(...)`:** Kiểm tra từng track vắng mặt (dùng `_eff_to_raw_mono` cho truy vấn xe đang chạy & `onset_mono`):
+    - Chạy **5 khóa chung chống báo giả:** (1) `_is_border_walkout`, (2) vùng `safe_exit` (hầm đi bộ/cầu thang), (3) bị **xe đang chạy** che (`is_occluded_by_moving_vehicle`), (4) **lên cửa cabin xe đỗ** (`is_boarding_parked_vehicle`), (5) **`reappeared_upright_nearby` dùng chung** kiểm tra cả `active_upright_centers` lẫn lịch sử `_recent_upright_appearances` (`t_app ≥ last_seen_time + 0.10`, `pid_app != track.person_id`, khoảng cách `≤ 0.55 * max(ref_h, uscale)`).
+    - **Nhánh 2 (`PIT_FALL`):** Tìm đỉnh trước sụt `pit_apex_idx` trên `sm_upper_y` (cách cuối `≥ 0.08s`, **phá hòa vùng bằng phẳng `≤ 0.01 * max(sm_h)` về chỉ số muộn nhất** ngay trước cú rơi cho người đi ngang vào miệng hố) và chuẩn hóa theo chiều cao cục bộ tại hố `local_pit_ref_h`. Yêu cầu rơi thẳng đứng chiếm ưu thế, tốc độ rơi `≥ 1.35 H/s` (`1.1475` trong vùng `hazard`), biến mất `≥ 1.20s` (`0.80s` trong `hazard`), và thỏa 1 trong 3 chế độ con:
       - **2A (`whole_body_drop`):** Đầu (`≥ 0.42H`), hông (`≥ 0.30H`), cổ chân (`≥ 0.18H`) cùng tụt.
-      - **2B (`bottom_up_sink`):** Đầu cửa sổ còn `≥ 2` khớp chân, cuối cửa sổ mất sạch khớp chân (`0`), đầu tụt xuống ngang mức hông cũ.
+      - **2B (`bottom_up_sink`):** Đầu cửa sổ (kiểm tra đối chiếu cả `first_p` lẫn **`apex_p` + `local_pit_ref_h`** cho kịch bản đi xa rồi lún chân) còn `≥ 2` khớp chân, cuối cửa sổ mất sạch khớp chân (`0`), đầu tụt xuống ngang mức hông cũ.
       - **2C (`rim_clipped_sink`):** Bắt sụt cống/hố ga ngay cả khi YOLO kẹt chân ảo ở miệng hố — rơi đứng mạnh (`≥ 1.40×` ngang), đầu/đỉnh hộp hạ sâu (`≥ 0.25H / 0.26H`), tốc độ trung bình `≥ 0.55 H/s`, **hộp co chiều cao `≥ 22%`** trong khi **đáy hộp ghim tại mép cống (`bot_drift ≤ 0.16H`)**, dáng hẹp thẳng (`aspect < 0.90`) và không xuất hiện lại quanh miệng hố.
     - **Nhánh 3A (`OCCLUDED_FALL` tĩnh):** Đang ngã nặng (`verifying` hoặc `prob >= thr` + xung `≤ 2s`, nằm ngang hoặc `torso ≥ 0.92`, hông tụt `≥ 0.25H`) rồi biến mất dưới vật cản tĩnh (`1.40s` nếu `find_static_occluder` thấy bàn/xe đỗ; `3.65s` nếu không thấy vật cản để nhường đường cho Relink).
     - **Nhánh 3B (`OCCLUDED_FALL` va chạm tốc độ cao):** Đâm về phía **xe tĩnh (`vehicle`)** ở `≥ 1.40 H/s`, không phanh (`tail ≥ 55%`), bị che dần, vượt qua khóa `_has_far_side_reemergence`, và biến mất lâu hơn `max(1.40s, min(3.5s, 1.4 × thời_gian_đi_hết_xe))`.
-    - **Nhánh 4A mất dấu tại chỗ:** Đã khởi phát `crash_collapse_onset_mono`, không thấy ai đứng dậy trong bán kính `0.85H`, đã trôi `≥ 1.00s` từ lúc sụp và biến mất `≥ 0.75s` → xác nhận `FALL`.
+    - **Nhánh 4A mất dấu tại chỗ:** Đã khởi phát `crash_collapse_onset_mono`, không thấy ai khác đứng dậy trong bán kính `0.85H` (lọc tường minh **`pid_app != track.person_id`**), đã trôi `≥ 1.00s` từ lúc sụp và biến mất `≥ 0.75s` → xác nhận `FALL`.
 
 ##### F. Hàm Điều phối tổng mỗi khung hình
-19. **`process_detections(track_ids, bboxes_xyxy, keypoints_batch, now_mono, now_wall, frame_shape, scene_guard, roi_manager)`:**
+20. **`process_detections(track_ids, bboxes_xyxy, keypoints_batch, now_mono, now_wall, frame_shape, scene_guard, roi_manager)`:**
     1. Chuẩn hóa đồng hồ `_normalize_monotonic_clock`.
     2. Khử trùng raw ID trong cùng frame (giữ mẫu có `(valid_count, mean_conf_valid)` cao nhất).
-    3. Quét trước hoán đổi ID người đang ngủ (`displaced=True`).
-    4. Duyệt từng người: Relink / cấp ID chính tắc → bỏ qua nếu `is_noisy_or_occluded` → chuyển giao hộp trùng `_try_handoff_colocated_approach` → ghi `_record_plunge_point` → ghi nhật ký người đứng → phục hồi ngã cùng ID bị gián đoạn mờ `0.45–2.0s` → **bộ lấy mẫu phân số 15.0 Hz** (`sample_dt_accum` hướng về `target_dt = frame_stride / 30.0`) đẩy vào `track.samples` + cập nhật chiều cao chuẩn → cập nhật `_update_approach_kinematics` → **kiểm tra Non-destructive Rider guard** (nếu đang lái xe thẳng thì hiển thị `"Rider"` và bỏ qua chấm AI, vẫn giữ nguyên lịch sử!) → đưa vào `pending_eval` nếu đủ `min_warmup (3)` và đúng nhịp 15 Hz.
+    3. Quét trước hoán đổi ID người đang ngủ (`displaced=True` cả khi người ngủ bật dậy đột ngột lẫn **khi track người ngủ bị rơi/gộp mất khỏi `active_canonical_pids`**, bảo toàn `ztime` gốc).
+    4. Duyệt từng người: Relink / cấp ID chính tắc → bỏ qua nếu `is_noisy_or_occluded` → chuyển giao hộp trùng `_try_handoff_colocated_approach` → ghi `_record_plunge_point` → ghi nhật ký người đứng `_recent_upright_appearances` (**loại trừ tư thế đã sụp đổ `aspect ≥ 1.50` hoặc `h_px ≤ 0.65 * ref_h`**) → phục hồi ngã cùng ID bị gián đoạn mờ `0.45–2.0s` → **bộ lấy mẫu phân số 15.0 Hz** (`sample_dt_accum` hướng về `target_dt = frame_stride / 30.0`) đẩy vào `track.samples` + cập nhật chiều cao chuẩn → cập nhật `_update_approach_kinematics` → **kiểm tra Non-destructive Rider guard** (nếu đang lái xe thẳng thì hiển thị `"Rider"` và bỏ qua chấm AI, vẫn giữ nguyên lịch sử!) → đưa vào `pending_eval` nếu đủ `min_warmup (3)` và đúng nhịp 15 Hz.
     5. **Suy luận AI 1 batch duy nhất** (`build_features` → `standardize_features` → `classifier.predict_*`) rồi chạy `_update_track_decision` cho từng người trong batch.
     6. Chạy `_evaluate_crash_collapse` (Nhánh 4A) cho các ứng viên hiển thị.
     7. Chạy `_evaluate_vanished_tracks` (Nhánh 2, 3A, 3B, 4A mất dấu).
@@ -323,7 +329,7 @@ Khi câu hỏi vấn đáp là **"Hãy mô tả luồng dữ liệu đi qua các
 
 ---
 
-### 2.6 `outdoor_guard.py` (1.213 dòng) — HeavySceneGuard, ROI, Clutter Filter & Ảnh Cứu hộ
+### 2.6 `outdoor_guard.py` (1.331 dòng) — HeavySceneGuard, ROI, Clutter Filter & Ảnh Cứu hộ
 
 **Vai trò:** Cung cấp ngữ cảnh môi trường (tách **xe đang chạy** vs **xe đỗ/bàn ghế tĩnh**, phát hiện hố ga/cống mở, quản lý vùng ROI cố định, lọc nhiễu ngoại cảnh, khóa người đi xe máy Hà Nội, và ghép ảnh cứu hộ BEFORE/NOW).
 
@@ -343,16 +349,16 @@ Khi câu hỏi vấn đáp là **"Hãy mô tả luồng dữ liệu đi qua các
 | `filter_outdoor_clutter_detections(...)` | Lọc rác đầu vào YOLO-Pose trước tracker: loại bbox `< 24px`, hộp nằm trong `ignore_zones`, chó mèo bị nhận nhầm người (`IoU ≥ 0.45` với `animal` và `mean_conf < 0.65`), và bóng ma khung xương (mọi khớp chụm lại `< 4px`). |
 
 #### 4 Class chính trong `outdoor_guard.py`
-1. **`TrackedObstacle` (dataclass):** Lưu `obs_id`, `category`, `label`, `bbox_xyxy`, `mask_polygon`, vận tốc `vx/vy/speed_px_s`, `is_moving`, `moving_streak`, `seen_count`.
+1. **`TrackedObstacle` (dataclass):** Lưu `obs_id`, `category`, `label`, `bbox_xyxy`, `mask_polygon`, vận tốc `vx/vy/speed_px_s`, `is_moving`, `moving_streak`, `seen_count`, và bộ đệm lịch sử tâm `_center_history (deque maxlen=4)` phục vụ kiểm tra dịch chuyển ròng chống rung mask xe đỗ.
    - `center`, `scale_px`.
    - `contains_point(px, py, pad_px)`: dùng `cv2.pointPolygonTest(..., measureDist=True) >= -pad_px` chính xác từng pixel khi có mask polygon (fallback bbox).
    - `overlap_fraction_with_bbox(target_bbox, grid_n=5)`: **Lưới 5×5 (25 điểm)** bên trong hộp mục tiêu thử với mask polygon! Giải quyết lỗi hộp chữ nhật AABB của xe đỗ chéo bị phình to nuốt nhầm người đi bộ cạnh xe.
 2. **`ROIPolygon` & `ROIZoneManager`:** Đọc JSON vùng tọa độ chuẩn hóa `[0..1]` (`from_json_file`, `from_dict`) cho 3 nhóm vùng: `hazard_zones` (`match_hazard_zone`), `safe_exit_zones` (`match_safe_exit`), và `ignore_zones` (`is_in_ignore_zone`), kiểm tra điểm nằm trong đa giác qua `_point_in_zones`.
-3. **`HeavySceneGuard` (13 phương thức):**
-   - `__init__`, `set_detect_stride`, `has_outdoor_traffic_or_hazard`, `compute_fps_normalized_stride`.
+3. **`HeavySceneGuard` (16 phương thức):**
+   - `__init__`, `set_detect_stride` (tự thu hẹp `_observed_detect_dt` khi stride giảm), **`_effective_obstacle_memory()`** (giữ đúng `obstacle_memory_seconds` khi gọi `update_obstacles()` trực tiếp, và tự mở rộng an toàn tới `min(4.0, cadence_dt * 1.35 + 0.25)` khi `update_from_frame()` đo được chu kỳ quét FPS thấp như 10 FPS với `stride=15`), `has_outdoor_traffic_or_hazard`, `compute_fps_normalized_stride`.
    - `_init_single_model` & `_load_scene_model`: hỗ trợ 4 họ mô hình theo tên file — `YOLOE` (open-vocab + text prompt embeddings + pixel masks), `RT-DETR`, `YOLO-World`, và `YOLO*-Seg` (COCO-80 masks); nếu lỗi cả chính & phụ thì hạ cấp êm về `_model = None`.
-   - `update_from_frame` & `_unpack_ultralytics_result`: chạy suy luận theo `detect_stride` và bóc bbox + mask polygon.
-   - `update_obstacles` & `_prune_expired`: ghép vật cản cùng loại theo `IoU ≥ 0.15` hoặc khoảng cách tâm `≤ 0.55`, tính vận tốc EMA (`0.6/0.4`) và phân loại **MOVING vs STATIC** cho `vehicle`/`two_wheeler`: tốc độ chuẩn hóa `norm_speed = speed / scale_px`; tăng `moving_streak` nếu `≥ 0.22`, chốt **`is_moving = (moving_streak >= 2) or (norm_speed >= 0.45)`** (bỏ qua rung bbox của xe đang đỗ!). Lưu lịch sử xe đang chạy vào `_moving_vehicle_history (maxlen=60, 3s)`. Xóa vật cản hết hạn (`15s` cho `hazard`, `1.2s` cho còn lại).
+   - `update_from_frame` & `_unpack_ultralytics_result`: chạy suy luận theo `detect_stride`, đo nhịp `_est_frame_dt` / `_observed_detect_dt` (reset sạch khi đồng hồ lùi `df < 0`), và bóc bbox + mask polygon.
+   - `update_obstacles` & `_prune_expired`: ghép vật cản cùng loại bằng **ghép cặp 1-1 tối ưu toàn cục** (`candidate_pairs` ưu tiên IoU + khóa tỷ lệ kích thước `scale_ratio >= 0.45`), dự đoán tâm theo vận tốc **`(tcx + vx*dt, tcy + vy*dt)`** cho `vehicle`/`two_wheeler` kèm cửa thu giữ thích nghi `dt` (`min(1.15, max(0.55, 0.45 + 2.5*dt))` khi `dt <= 0.45s`), tính vận tốc EMA (`0.6/0.4`) và phân loại **MOVING vs STATIC**: bắt buộc chặt **`is_moving = (moving_streak >= 2)`** (đã bỏ nhánh tắt 1 khung `norm_speed >= 0.45`) kèm kiểm tra dịch chuyển ròng trên `_center_history` (`norm_speed >= 0.22`, `inst_norm_speed >= 0.15`, `net_norm_speed >= 0.18` và giảm chấn EMA `0.25×` khi `net_norm_speed < 0.15`) để triệt tiêu hoàn toàn gai `is_moving` giả do gộp mask/nảy lại quanh xe đang đỗ! Lưu lịch sử xe đang chạy vào `_moving_vehicle_history (maxlen=60, 3s)`. Xóa vật cản hết hạn theo `hazard_memory_seconds (15s)` cho `hazard` và `_effective_obstacle_memory()` cho các loại còn lại.
    - **5 phương thức truy vấn ngữ cảnh gọi từ `anti_adl.py`:**
      1. `is_occluded_by_moving_vehicle(person_bbox, vanish_mono, now_mono)`: `True` chỉ khi **xe đang chạy** phủ `≥ 22%` hộp người trong `[vanish - 0.65, now + 0.1]` (xe đỗ/bàn không bao giờ kích hoạt).
      2. `is_boarding_parked_vehicle(...)`: `True` chỉ khi người đi chậm (`< 1.35 H/s`), di chuyển ngang (`dx ≥ 0.8*dy`, `dy < 0.35`) vào **60% nửa trên cabin** của xe đỗ (không bao giờ chặn cú rơi xuống gầm 40% dưới hay cú đâm tốc độ cao!).
@@ -656,7 +662,7 @@ Khi câu hỏi vấn đáp là **"Hãy mô tả luồng dữ liệu đi qua các
 
 ---
 
-### 4.3 Thư mục `tests/` — Hệ thống Kiểm thử Tự động (**17 file · 602 `pytest` + 5 `verify_pipeline.py`**)
+### 4.3 Thư mục `tests/` — Hệ thống Kiểm thử Tự động (**17 file · 618 `pytest` + 5 `verify_pipeline.py`**)
 
 | File Test | Số test | Vai trò kiểm chứng |
 | :--- | :---: | :--- |
@@ -674,11 +680,11 @@ Khi câu hỏi vấn đáp là **"Hãy mô tả luồng dữ liệu đi qua các
 | `tests/test_swarm_missed_falls.py` | 28 | Bộ săn lỗi bỏ sót ngã nâng cao (ngã hai nhịp, trượt chân, che khuất ngắn). |
 | `tests/test_v3_improvements.py` | 14 | Focal Loss, 2-Stage HNM, Temperature Scaling, Domain Augmentation, `ffmpeg -an`, ONNX/INT8 parity, `--explain-hud`. |
 | `tests/test_v4_sota_architectures.py` | 7 | `SkeletonStreamExtractor`, `STGCNFallNet`, `SkeletonTransformerFallNet`, Heterogeneous Ensemble ONNX + SHAP, 9 dataset extractors. |
-| `tests/test_outdoor_and_pit_fall.py` | 29 | Toàn bộ kịch bản đường phố Hà Nội: `HeavySceneGuard`, `ROIZoneManager`, `PIT_FALL` (2A/2B/2C `rim-clipped sink`), `OCCLUDED_FALL` (3A/3B + far-side reemergence), **Nhánh 4A Crash-to-Ground**, Rider guard, Pre-Event Rescue Snapshot. |
-| `tests/test_v4_production_deployment.py` | 20 | Kiểm định sản xuất v4 All-in-One: 2-Stage Cascade (`0.00e+00` parity), Auto-MPS, `--scene auto`, Auto-HD `1920px`, 60→30 FPS decimation, smoke test `compare_v2_vs_v4_video.py`. |
-| `tests/test_full_system_audit_regressions.py` | 23 | Khóa hồi quy mọi lỗi tinh vi phát hiện trong đợt Full-System Audit (NaN weight, TensorRT 10.x stream sync, blackbox IG, `.env` BOM, caption 1024 chars, snapshot pruning, multi-trial OOD). |
+| `tests/test_outdoor_and_pit_fall.py` | 38 | Toàn bộ kịch bản đường phố Hà Nội: `HeavySceneGuard`, `ROIZoneManager`, `PIT_FALL` (2A/2B/2C `rim-clipped sink`), `OCCLUDED_FALL` (3A/3B + far-side reemergence), **Nhánh 4A Crash-to-Ground**, Rider guard, Pre-Event Rescue Snapshot và 9 bộ test hồi quy SOTA Prediction Audit cho `anti_adl.py`. |
+| `tests/test_v4_production_deployment.py` | 21 | Kiểm định sản xuất v4 All-in-One: 2-Stage Cascade (`0.00e+00` parity), Auto-MPS, `--scene auto`, Auto-HD `1920px`, 60→30 FPS decimation, tracking xe 2 bánh nhanh 5 Hz / chống nhiễu xe đỗ / bộ nhớ FPS thấp (`outdoor_guard.py`), smoke test `compare_v2_vs_v4_video.py`. |
+| `tests/test_full_system_audit_regressions.py` | 28 | Khóa hồi quy mọi lỗi tinh vi phát hiện trong đợt Full-System Audit & SOTA Prediction Audit (NaN weight, per-member `mean`/`std`, pixel-space `torso_angle`, plank scale-floor, Cascade override/gate clamp, ONNX/TensorRT named outputs + batch chunking + static dims, TensorRT 10.x stream sync, blackbox IG, `.env` BOM, caption 1024 chars, snapshot pruning, multi-trial OOD). |
 
-*(Lưu ý: tổng 602 test case thu được khi pytest mở rộng các hàm `@pytest.mark.parametrize` trong 16 file test trên.)*
+*(Lưu ý: tổng 618 test case thu được khi pytest mở rộng các hàm `@pytest.mark.parametrize` trong 16 file test trên.)*
 
 ---
 
@@ -740,7 +746,7 @@ Khi câu hỏi vấn đáp là **"Hãy mô tả luồng dữ liệu đi qua các
 > - **Tầng 3 (Xác minh nằm ngang sau va chạm):** Phải giữ tư thế nằm sàn **`≥ 3/6` bước**; cú ngồi/cúi bị chặn bởi khóa chân/đùi/cẳng chân thẳng đứng (`_is_horizontal_posture` Rule 0), còn chống đẩy/plank/burpee bị chặn ngay bởi cờ **`is_plank_arm_propped`** (`features.py`).
 
 **Câu 15: Camera chạy ở 15 FPS, 30 FPS hay 60 FPS thì cửa sổ trượt 30 bước có bị chạy nhanh/chậm sai lệch so với lúc huấn luyện không?**
-> **Trả lời:** Không! Mở `anti_adl.py:process_detections` (L3040–3078): nhóm thay phép đếm frame cứng bằng **bộ lấy mẫu phân số 15.0 Hz (`sample_dt_accum`)** với chu kỳ mục tiêu `target_dt = frame_stride / 30.0 = 0.0667s`. Dù camera chạy 10, 30 hay 60 FPS, dữ liệu đẩy vào `track.samples` luôn giữ đúng nhịp `15 Hz` như dữ liệu huấn luyện (và `compute_window_kinematics` cũng chuẩn hóa vận tốc theo `eff_lag = max(dt*15, 1)`).
+> **Trả lời:** Không! Mở `anti_adl.py:process_detections` (L3224–3255): nhóm thay phép đếm frame cứng bằng **bộ lấy mẫu phân số 15.0 Hz (`sample_dt_accum`)** với chu kỳ mục tiêu `target_dt = frame_stride / 30.0 = 0.0667s`. Dù camera chạy 10, 30 hay 60 FPS, dữ liệu đẩy vào `track.samples` luôn giữ đúng nhịp `15 Hz` như dữ liệu huấn luyện (và `compute_window_kinematics` cũng chuẩn hóa vận tốc theo `eff_lag = max(dt*15, 1)`).
 
 **Câu 16: Nếu người ngã nhanh bị mờ chuyển động khiến YOLO mất dấu hoặc ByteTrack đổi ID giữa chừng thì hệ thống xử lý thế nào?**
 > **Trả lời:** Mở `anti_adl.py:_try_relink_switched_track`: hệ thống có 2 đường nối lại ID — **Path A (`≤ 1.0s`)** nối lại ngay khi hộp đứng chuyển sang hộp ngang theo `scale_ratio`/`containment`/trung vị 7 khớp neo, và **Path B (`0.20s–3.50s`)** phục hồi người bị mờ chuyển động biến mất rồi xuất hiện lại ở tư thế nằm sụp trên sàn. Đồng thời có **3 khóa chống người đứng cạnh (Bystander) cướp ID** và khóa `unphysical_snap` chống nhảy góc giả.

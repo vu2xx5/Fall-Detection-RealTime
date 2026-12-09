@@ -228,6 +228,8 @@ class MultiPersonFallTracker:
         self._eff_mono: float = 0.0
         self._frame_dt_hist: Deque[float] = deque(maxlen=30)
         self._nominal_frame_dt: float | None = None
+        self._fast_dt_hist: Deque[float] = deque(maxlen=120)
+        self._fast_dt_span_s: float = 0.0
         # Established calm-sleeper footprints: pid -> (cx, cy, scale, kpts_px, valid_mask, last_t, displaced)
         self._calm_sleeper_zones: dict[
             int, tuple[float, float, float, np.ndarray, np.ndarray, float, bool]
@@ -262,6 +264,8 @@ class MultiPersonFallTracker:
             self._eff_mono = now_mono
             self._frame_dt_hist.clear()
             self._nominal_frame_dt = None
+            self._fast_dt_hist.clear()
+            self._fast_dt_span_s = 0.0
             self.tracks.clear()
             self.active_vanished_markers.clear()
             self._calm_sleeper_zones.clear()
@@ -284,9 +288,28 @@ class MultiPersonFallTracker:
             dt_eff = dt_raw
         else:
             if dt_raw < 0.75 * self._nominal_frame_dt:
-                # Compressed burst frame arriving faster than established camera cadence
+                # Compressed burst frame arriving faster than established camera cadence.
+                # Re-lock nominal cadence ONLY after a sustained steady upward FPS switch
+                # (>=120 consecutive frames & >=3.0s raw wall time with low jitter), so short
+                # RTSP catch-up bursts stay clamped without locking 2x speed forever on 15->30 FPS.
                 dt_eff = self._nominal_frame_dt
+                if 0.002 <= dt_raw <= 0.25:
+                    self._fast_dt_hist.append(dt_raw)
+                    self._fast_dt_span_s += dt_raw
+                    if len(self._fast_dt_hist) >= 120 and self._fast_dt_span_s >= 3.0:
+                        med_f = float(np.median(self._fast_dt_hist))
+                        std_f = float(np.std(self._fast_dt_hist))
+                        if med_f > 0.0 and (std_f / med_f) < 0.15:
+                            self._nominal_frame_dt = med_f
+                            self._fast_dt_hist.clear()
+                            self._fast_dt_span_s = 0.0
+                            dt_eff = dt_raw
+                else:
+                    self._fast_dt_hist.clear()
+                    self._fast_dt_span_s = 0.0
             else:
+                self._fast_dt_hist.clear()
+                self._fast_dt_span_s = 0.0
                 dt_eff = dt_raw
                 if 0.75 * self._nominal_frame_dt <= dt_raw <= 1.35 * self._nominal_frame_dt:
                     self._nominal_frame_dt = 0.95 * self._nominal_frame_dt + 0.05 * dt_raw
@@ -294,6 +317,13 @@ class MultiPersonFallTracker:
         self._eff_mono += dt_eff
         self._last_raw_mono = now_mono
         return self._eff_mono
+
+    @staticmethod
+    def _eff_to_raw_mono(eff_t: float, eff_mono: float, raw_mono: float) -> float:
+        """Map an internal `_eff_mono` timestamp back into external caller `now_mono` time."""
+        if not np.isfinite(raw_mono):
+            return float(eff_t)
+        return float(raw_mono - (eff_mono - eff_t))
 
     def _allocate_canonical_pid(self, raw_pid: int) -> int:
         """Assign a unique canonical person ID that never reuses an active or recently evicted ID."""
@@ -649,13 +679,27 @@ class MultiPersonFallTracker:
         ):
             return False
 
-        # 1. Standard upright (narrow aspect, upright torso)
-        if sample.aspect < 0.80 and (
-            not sample.torso_ok
-            or (sample.torso_angle < 0.55 and sample.torso_dy > 0.22)
-        ):
-            if sample.torso_ok or not sample.head_sh_ok or sample.head_sh_angle < 0.55:
-                return True
+        # 1. Standard upright (narrow aspect, upright torso — when torso is occluded,
+        #    require positive upright orientation and never label horizontal legs or
+        #    sideways shoulders as upright)
+        if sample.aspect < 0.80:
+            if sample.torso_ok:
+                if sample.torso_angle < 0.55 and sample.torso_dy > 0.22:
+                    return True
+            else:
+                if not (sample.sh_line_ok and sample.sh_line_angle >= 0.55) and not (
+                    sample.leg_ok and sample.leg_angle >= 0.65
+                ):
+                    if (
+                        (sample.head_sh_ok and sample.head_sh_angle < 0.55)
+                        or (sample.sh_line_ok and sample.sh_line_angle < 0.40)
+                        or (
+                            sample.leg_ok
+                            and sample.leg_angle < 0.55
+                            and sample.leg_dy_ratio >= 0.42
+                        )
+                    ):
+                        return True
 
         # 2. Wide-armed standing / seated upright / legs-cropped upper-body upright
         #    (outstretched arms on armrests/walker or cropped legs inflate aspect up to ~1.5)
@@ -766,7 +810,7 @@ class MultiPersonFallTracker:
 
         if is_horizontal and recent_rapid_impulse:
             track.post_impulse_horiz_streak += 1
-        elif not is_horizontal:
+        else:
             track.post_impulse_horiz_streak = 0
 
         # Track established calm sleepers (non-falling horizontal people) so an active-track
@@ -910,10 +954,11 @@ class MultiPersonFallTracker:
                 )
 
             # Extend verification while actively accumulating horizontal floor hits (prevents
-            # two-stage stumble->collapse from expiring on the exact step the body hits floor).
+            # two-stage stumble->collapse from expiring on the exact step the body hits floor
+            # or aborting prematurely on a single non-horizontal/non-upright jitter step).
             max_verif_steps = (
                 cfg.post_impact_window_steps + cfg.post_impact_min_horizontal_steps
-                if is_horizontal
+                if (is_horizontal or track.post_impact_horizontal_hits > 0)
                 else cfg.post_impact_window_steps
             )
             # Cancel early if person clearly recovered upright (>=2 steps) or window expired
@@ -1149,22 +1194,34 @@ class MultiPersonFallTracker:
             ):
                 continue
 
+            prev_valid_s = (
+                cand_tr.last_valid_sample
+                if cand_tr.last_valid_sample is not None
+                else (cand_tr.samples[-1] if cand_tr.samples else None)
+            )
+            valid_dt = (
+                (now_mono - prev_valid_s.timestamp_mono)
+                if (prev_valid_s is not None and prev_valid_s.timestamp_mono > 0.0)
+                else dt
+            )
+
             # --- Path A: Standard short-window ByteTrack ID-switch relink (dt <= relink_win) ---
             matched_standard = False
             if relink_win > 0.0 and dt <= relink_win:
                 # Reject physically impossible instantaneous standing/leaning -> flat sleeper snaps
-                # (e.g. caregiver stepping away revealing an already-sleeping person 67-100ms later)
+                # (e.g. caregiver stepping away revealing an already-sleeping person 67-100ms later).
+                # Use elapsed time since last VALID pose (`valid_dt`) so noisy/blurred frames
+                # prior to an ID switch never artificially inflate `dta / dt`.
                 unphysical_snap = False
                 if (
-                    dt < 0.25
-                    and cand_tr.samples
+                    valid_dt < 0.25
+                    and prev_valid_s is not None
                     and not new_sample.is_noisy_or_occluded
                     and not new_is_inverted_fall
                 ):
-                    prev_s_chk = cand_tr.samples[-1]
-                    if prev_s_chk.torso_ok and new_sample.torso_ok:
-                        dta = new_sample.torso_angle - prev_s_chk.torso_angle
-                        if dta >= 0.70 and (dta / max(dt, 0.033)) >= 6.0:
+                    if prev_valid_s.torso_ok and new_sample.torso_ok:
+                        dta = new_sample.torso_angle - prev_valid_s.torso_angle
+                        if dta >= 0.70 and (dta / max(valid_dt, 0.033)) >= 6.0:
                             unphysical_snap = True
 
                 scale_ok = (not unphysical_snap) and (
@@ -1179,15 +1236,14 @@ class MultiPersonFallTracker:
                 if scale_ok:
                     # Median core/anchor joint distance (robust against single-limb proximity)
                     med_joint_dist: float | None = None
-                    if cand_tr.samples and np.any(new_valid):
-                        prev_s = cand_tr.samples[-1]
-                        both_valid = prev_s.valid_mask & new_valid
+                    if prev_valid_s is not None and np.any(new_valid):
+                        both_valid = prev_valid_s.valid_mask & new_valid
                         anchor_valid = both_valid[anchor_indices]
                         if int(anchor_valid.sum()) >= 2:
                             idx_use = anchor_indices[anchor_valid]
                             j_dists = (
                                 np.linalg.norm(
-                                    kpts[idx_use, :2] - prev_s.kpts_px[idx_use, :2],
+                                    kpts[idx_use, :2] - prev_valid_s.kpts_px[idx_use, :2],
                                     axis=-1,
                                 )
                                 / ref_scale
@@ -1196,7 +1252,7 @@ class MultiPersonFallTracker:
                         elif int(both_valid.sum()) >= 3:
                             j_dists = (
                                 np.linalg.norm(
-                                    kpts[both_valid, :2] - prev_s.kpts_px[both_valid, :2],
+                                    kpts[both_valid, :2] - prev_valid_s.kpts_px[both_valid, :2],
                                     axis=-1,
                                 )
                                 / ref_scale
@@ -1239,7 +1295,7 @@ class MultiPersonFallTracker:
             # and reappears collapsed horizontally on the floor below — still gated by
             # post-impact verification. Supports `ref_upper_h_px` when legs were occluded.
             if (
-                dt < 0.20
+                max(dt, valid_dt) < 0.20
                 or scale_ratio < 0.45
                 or new_sample.is_noisy_or_occluded
                 or new_is_upright
@@ -1615,20 +1671,59 @@ class MultiPersonFallTracker:
         calm_speed_cap = float(getattr(cfg, "crash_collapse_max_ground_speed_h_s", 0.65))
 
         # 1. Refresh depth-matched upright anchors so perspective changes (receding/approaching
-        #    camera) are always referenced at impact depth, while ignoring leg-clipped frames.
+        #    camera, leaning cyclists/riders, and post-pole-occlusion depth shifts) are always
+        #    referenced at impact depth, while ignoring leg-clipped frames & in-place crouches.
         non_collapsed = (
             not is_horiz
             and sample.aspect < 1.15
             and (not sample.torso_ok or sample.torso_angle < 0.72)
         )
-        is_upright_anchor = (
+        strict_upright_pose = (
             not is_horiz
             and (not sample.torso_ok or sample.torso_angle < 0.45)
             and sample.aspect < 0.85
+        )
+        clean_anchor_pose = (
+            not is_horiz
+            and (not sample.torso_ok or sample.torso_angle < 0.60)
+            and sample.aspect < 1.15
+        )
+        crouching_in_place = (
+            track.pre_crash_ref_h_px is not None
+            and track.pre_crash_ref_h_px > 20.0
+            and track.pre_crash_upper_y is not None
+            and curr.upper_y > track.pre_crash_upper_y + 0.12 * track.pre_crash_ref_h_px
+            and sample.h_px < 0.90 * track.pre_crash_ref_h_px
+            and (
+                track.pre_crash_bot_y is None
+                or abs(curr.bot_y - track.pre_crash_bot_y) <= 0.12 * track.pre_crash_ref_h_px
+            )
+        )
+        depth_moved_away = (
+            track.pre_crash_ref_h_px is not None
+            and track.pre_crash_ref_h_px > 20.0
+            and curr.valid_lower_count >= 2
+            and sample.leg_ok
+            and sample.leg_angle < 0.55
+            and sample.leg_dy_ratio >= 0.35
+            and (
+                (
+                    track.pre_crash_upper_y is not None
+                    and curr.upper_y <= track.pre_crash_upper_y + 0.10 * track.pre_crash_ref_h_px
+                )
+                or (
+                    track.pre_crash_bot_y is not None
+                    and abs(curr.bot_y - track.pre_crash_bot_y) > 0.15 * track.pre_crash_ref_h_px
+                )
+            )
+        )
+        is_upright_anchor = (
+            (strict_upright_pose or (clean_anchor_pose and not crouching_in_place))
             and (
                 track.pre_crash_ref_h_px is None
                 or track.pre_crash_ref_h_px <= 20.0
                 or sample.h_px > 0.75 * track.pre_crash_ref_h_px
+                or depth_moved_away
             )
         )
         if is_upright_anchor and sample.h_px >= 20.0:
@@ -1637,6 +1732,7 @@ class MultiPersonFallTracker:
             elif (
                 curr.valid_lower_count >= 1
                 or sample.h_px >= 0.85 * track.pre_crash_ref_h_px
+                or depth_moved_away
             ):
                 track.pre_crash_ref_h_px = (
                     0.65 * track.pre_crash_ref_h_px + 0.35 * float(sample.h_px)
@@ -1766,6 +1862,17 @@ class MultiPersonFallTracker:
                 ref_h_chk is None
                 or ref_h_chk <= 20.0
                 or sample.h_px > 0.75 * ref_h_chk
+                or (
+                    curr.valid_lower_count >= 2
+                    and sample.leg_ok
+                    and sample.leg_angle < 0.40
+                    and sample.leg_dy_ratio >= 0.42
+                    and sample.aspect < 0.75
+                    and (
+                        track.pre_crash_bot_y is None
+                        or abs(curr.bot_y - track.pre_crash_bot_y) > 0.15 * ref_h_chk
+                    )
+                )
             )
         )
         if is_upright_tall and inst_speed_ok and inst_speed_h_s < calm_speed_cap:
@@ -1792,6 +1899,7 @@ class MultiPersonFallTracker:
         bbox: np.ndarray,
         eff_mono: float,
         now_wall: float,
+        raw_mono: float | None = None,
     ) -> FallConfirmationEvent | None:
         """
         Branch 4A: Camera-angle-invariant High-Energy Crash-to-Ground Collapse detector.
@@ -2016,6 +2124,11 @@ class MultiPersonFallTracker:
             curr_torso_ok=sample.torso_ok,
             curr_h_px=sample.h_px,
         )
+        onset_raw_4a = self._eff_to_raw_mono(
+            float(track.crash_collapse_onset_mono),
+            eff_mono,
+            eff_mono if raw_mono is None else raw_mono,
+        )
         return FallConfirmationEvent(
             person_id=track.person_id,
             confidence=conf_score,
@@ -2023,7 +2136,7 @@ class MultiPersonFallTracker:
             timestamp_wall=now_wall,
             kinematics=kin,
             event_type="FALL",
-            onset_mono=float(track.crash_collapse_onset_mono),
+            onset_mono=onset_raw_4a,
             last_bbox_xyxy=bbox.copy(),
             reason=reason,
         )
@@ -2182,6 +2295,7 @@ class MultiPersonFallTracker:
         frame_shape: tuple[int, int] | None,
         scene_guard: Any | None,
         roi_manager: Any | None,
+        raw_mono: float | None = None,
     ) -> list[FallConfirmationEvent]:
         """
         Inspect absent (vanished) tracks for:
@@ -2318,8 +2432,12 @@ class MultiPersonFallTracker:
             if roi_manager is not None and roi_manager.match_safe_exit(vanish_pt, frame_shape) is not None:
                 track.pit_fall_evaluated = True
                 continue
+            ext_now_mono = eff_mono if raw_mono is None else raw_mono
+            ext_vanish_mono = self._eff_to_raw_mono(
+                track.last_seen_time, eff_mono, ext_now_mono
+            )
             if scene_guard is not None and scene_guard.is_occluded_by_moving_vehicle(
-                last_p.bbox_xyxy, track.last_seen_time, eff_mono
+                last_p.bbox_xyxy, ext_vanish_mono, ext_now_mono
             ):
                 track.pit_fall_evaluated = True
                 continue
@@ -2340,10 +2458,17 @@ class MultiPersonFallTracker:
                     track.pit_fall_evaluated = True
                     continue
 
-            # If an upright person is standing right on the vanish spot now, person likely reappeared
+            # If an upright person is standing right on the vanish spot now — or stood
+            # upright right on the vanish spot after this track vanished (and later walked
+            # away) — the person recovered/reappeared under a new ID rather than staying lost.
             reappeared_upright_nearby = any(
                 float(np.hypot(ucx - last_p.cx, ucy - last_p.cy)) <= 0.55 * max(ref_h, uscale)
                 for (ucx, ucy, uscale) in active_upright_centers
+            ) or any(
+                (t_app >= track.last_seen_time + 0.10)
+                and pid_app != track.person_id
+                and float(np.hypot(ucx - last_p.cx, ucy - last_p.cy)) <= 0.55 * max(ref_h, uscale)
+                for (t_app, ucx, ucy, uscale, pid_app) in self._recent_upright_appearances
             )
             if reappeared_upright_nearby:
                 continue
@@ -2352,8 +2477,9 @@ class MultiPersonFallTracker:
             # When a pedestrian walks away from the camera before stepping into a manhole/pit,
             # `win[0]` still reflects walking-away upward drift (`upper_y` rising) and a larger
             # closer-to-camera `ref_h`. Anchor pit-plunge geometry at the actual pre-plunge apex
-            # on the glitch-smoothed `sm_upper_y` series and normalize by the smoothed local height
-            # at the pit so neither walking-away perspective nor a 1-frame YOLO glitch corrupts it.
+            # on the glitch-smoothed `sm_upper_y` series (breaking ties/flat plateaus toward the
+            # latest pre-plunge index so prior lateral walking never inflates `pit_dx_net`) and
+            # normalize by the smoothed local height at the pit.
             pit_apex_idx = 0
             if len(win) >= 3:
                 valid_apex_indices = [
@@ -2362,7 +2488,18 @@ class MultiPersonFallTracker:
                     if (last_p.t_mono - win[i].t_mono) >= 0.08
                 ]
                 if valid_apex_indices:
-                    pit_apex_idx = min(valid_apex_indices, key=lambda i: sm_upper_y[i])
+                    min_sm_y = min(sm_upper_y[i] for i in valid_apex_indices)
+                    apex_tol = 0.01 * max(max(sm_h), 20.0)
+                    plateau_indices = [
+                        i
+                        for i in valid_apex_indices
+                        if (sm_upper_y[i] - min_sm_y) <= apex_tol
+                    ]
+                    pit_apex_idx = (
+                        max(plateau_indices)
+                        if plateau_indices
+                        else min(valid_apex_indices, key=lambda i: (sm_upper_y[i], -i))
+                    )
             pit_win = win[pit_apex_idx:]
             apex_p = pit_win[0]
             local_pit_ref_h = max(max(sm_h[pit_apex_idx:]), 20.0)
@@ -2423,13 +2560,27 @@ class MultiPersonFallTracker:
                 and eff_dy_ankle >= cfg.min_ankle_drop_ratio
             )
             first_hip_y = hip_pts[0].hip_y if hip_pts else (first_p.top_y + 0.50 * first_p.h_px)
+            apex_hip_y = (
+                pit_hip_pts[0].hip_y
+                if pit_hip_pts
+                else (apex_p.top_y + 0.50 * apex_p.h_px)
+            )
             bottom_up_sink = (
-                first_p.valid_lower_count >= 2
-                and last_p.valid_lower_count == 0
+                last_p.valid_lower_count == 0
                 and last_p.valid_upper_count >= 1
                 and eff_dy_head >= req_head_drop
-                and first_hip_y is not None
-                and sm_upper_y[-1] >= (first_hip_y - 0.10 * ref_h)
+                and (
+                    (
+                        first_p.valid_lower_count >= 2
+                        and first_hip_y is not None
+                        and sm_upper_y[-1] >= (first_hip_y - 0.10 * ref_h)
+                    )
+                    or (
+                        apex_p.valid_lower_count >= 2
+                        and apex_hip_y is not None
+                        and sm_upper_y[-1] >= (apex_hip_y - 0.10 * local_pit_ref_h)
+                    )
+                )
             )
             # Sub-Mode 2C: Rim-Clipped Manhole/Sewer Sink (handles real YOLO11-Pose hallucinating
             # knee/ankle keypoints right on the manhole rim while the body sinks bottom-up into the
@@ -2689,9 +2840,10 @@ class MultiPersonFallTracker:
                     for (ucx, ucy, uscale) in active_upright_centers
                 ) or any(
                     t_app >= (onset_mono_4a + 0.15)
+                    and pid_app != track.person_id
                     and float(np.hypot(ucx - ccx, ucy - ccy))
                     <= 0.85 * max(collapse_ref_h, uscale)
-                    for (t_app, ucx, ucy, uscale, _pid_app) in self._recent_upright_appearances
+                    for (t_app, ucx, ucy, uscale, pid_app) in self._recent_upright_appearances
                 )
                 if upright_reappeared:
                     track.crash_collapse_onset_mono = None
@@ -2754,18 +2906,21 @@ class MultiPersonFallTracker:
                 )
                 if event_type == "PIT_FALL":
                     # Capture exact pre-plunge apex frame & bbox for Pre-Event Rescue Snapshot
-                    onset_mono = float(apex_p.t_mono)
+                    onset_mono_eff = float(apex_p.t_mono)
                     onset_bbox = apex_p.bbox_xyxy.copy()
                 elif event_type == "FALL" and track.crash_collapse_onset_mono is not None:
-                    onset_mono = float(track.crash_collapse_onset_mono)
+                    onset_mono_eff = float(track.crash_collapse_onset_mono)
                     onset_bbox = (
                         track.crash_collapse_last_bbox.copy()
                         if track.crash_collapse_last_bbox is not None
                         else last_p.bbox_xyxy.copy()
                     )
                 else:
-                    onset_mono = float(first_p.t_mono)
+                    onset_mono_eff = float(first_p.t_mono)
                     onset_bbox = first_p.bbox_xyxy.copy()
+                onset_mono = self._eff_to_raw_mono(
+                    onset_mono_eff, eff_mono, ext_now_mono
+                )
                 self.active_vanished_markers.append(
                     VanishedAlertMarker(
                         person_id=track.person_id,
@@ -2868,21 +3023,30 @@ class MultiPersonFallTracker:
                     dedup_indices[raw_pid] = (idx, sample)
 
         # Pre-scan for active established calm sleepers that abruptly flipped upright on this
-        # frame (ByteTrack crossing ID swap) before processing other tracks in the same frame.
+        # frame (ByteTrack crossing ID swap) OR whose track was dropped/merged while another
+        # track takes over their floor footprint before processing other tracks in the same frame.
+        active_canonical_pids: set[int] = set()
         for raw_pid in ordered_raw_pids:
             _, sample = dedup_indices[raw_pid]
             tr_pre = self.tracks.get(raw_pid)
-            if (
-                tr_pre is not None
-                and tr_pre.calm_horizontal_streak >= 8
-                and not sample.is_noisy_or_occluded
-                and self._is_upright_posture(sample, tr_pre)
-                and tr_pre.person_id in self._calm_sleeper_zones
-            ):
-                z = self._calm_sleeper_zones[tr_pre.person_id]
-                self._calm_sleeper_zones[tr_pre.person_id] = (
-                    z[0], z[1], z[2], z[3], z[4], eff_mono, True
-                )
+            if tr_pre is not None:
+                active_canonical_pids.add(tr_pre.person_id)
+                if (
+                    tr_pre.calm_horizontal_streak >= 8
+                    and not sample.is_noisy_or_occluded
+                    and self._is_upright_posture(sample, tr_pre)
+                    and tr_pre.person_id in self._calm_sleeper_zones
+                ):
+                    z = self._calm_sleeper_zones[tr_pre.person_id]
+                    self._calm_sleeper_zones[tr_pre.person_id] = (
+                        z[0], z[1], z[2], z[3], z[4], eff_mono, True
+                    )
+        if self._calm_sleeper_zones:
+            for z_pid, z in list(self._calm_sleeper_zones.items()):
+                if not z[6] and z_pid not in active_canonical_pids:
+                    self._calm_sleeper_zones[z_pid] = (
+                        z[0], z[1], z[2], z[3], z[4], z[5], True
+                    )
 
         for raw_pid in ordered_raw_pids:
             idx, sample = dedup_indices[raw_pid]
@@ -2976,9 +3140,21 @@ class MultiPersonFallTracker:
             # rapid vertical drops even when the person just appeared (< 8 warmup steps!).
             self._record_plunge_point(track, sample, bbox, eff_mono)
             is_upright_obs = self._is_upright_posture(sample, track)
+            upright_log_ref_h = (
+                track.pre_crash_ref_h_px
+                or track.ref_standing_h_px
+                or track.ref_upper_h_px
+                or track.initial_ref_h_px
+            )
+            not_collapsed_pose = sample.aspect < 1.50 and (
+                upright_log_ref_h is None
+                or upright_log_ref_h <= 20.0
+                or sample.h_px > 0.65 * upright_log_ref_h
+            )
             if is_upright_obs or (
                 sample.torso_ok
                 and sample.torso_angle < 0.70
+                and not_collapsed_pose
                 and not self._is_horizontal_posture(sample, track)
             ):
                 ucx = 0.5 * float(bbox[0] + bbox[2])
@@ -3230,6 +3406,7 @@ class MultiPersonFallTracker:
                 bbox=bbox,
                 eff_mono=eff_mono,
                 now_wall=now_wall,
+                raw_mono=now_mono,
             )
             if crash_evt is not None:
                 confirmed_falls.append(crash_evt)
@@ -3267,6 +3444,7 @@ class MultiPersonFallTracker:
             frame_shape=frame_shape,
             scene_guard=scene_guard,
             roi_manager=roi_manager,
+            raw_mono=now_mono,
         )
         if vanished_events:
             confirmed_falls.extend(vanished_events)

@@ -1134,3 +1134,371 @@ def test_compare_v2_vs_v4_video_mismatched_tiles_zero_frames_and_json_safe(tmp_p
         with pytest.raises(SystemExit) as exc_info:
             cmp_mod.main(bad_argv)
         assert exc_info.value.code == 2
+
+
+# ==============================================================================
+# D. ML, Features, Model & Edge Runtime Audit Regressions (@audit-ml)
+# ==============================================================================
+
+
+def test_flat_floor_unclipped_torso_angle_and_plank_scale_floor(
+    classifier: model_mod.FallBiLSTMClassifier,
+) -> None:
+    """
+    Regressions for Findings #1 & #2:
+      1. `extract_frame_sample` must compute `torso_angle` in unclipped pixel space so flat
+         floor bodies (`w_px / h_px > 5.0`) are not biased upright while `raw_52[51]` stays
+         clipped at 5.0 for exact NN feature parity.
+      2. `is_plank_arm_propped` must require `arm_dy >= 0.20 * scale_px` so collapsed floor
+         victims with a hand resting near the chest are not vetoed as straight-arm planks,
+         while authentic high-plank poses remain rejected.
+    """
+    cfg = cfg_mod.SystemConfig()
+    tracker = anti_adl.MultiPersonFallTracker(
+        classifier=StubBiLSTMClassifier(classifier, prob_fn=0.90),
+        pose_cfg=cfg.pose,
+        bilstm_cfg=cfg.bilstm,
+        anti_adl_cfg=cfg.anti_adl,
+    )
+    track = anti_adl.PersonTrackState(person_id=1, seq_len=30, frame_stride=2)
+    track.ref_standing_h_px = 200.0
+
+    # 1. Super-flat floor victim (w=280, h=16, raw w/h=17.5, face occluded)
+    k_flat = np.zeros((17, 3), dtype=np.float32)
+    k_flat[5] = [140.0, 401.0, 0.9]
+    k_flat[6] = [140.0, 403.0, 0.9]
+    k_flat[11] = [220.0, 413.0, 0.9]
+    k_flat[12] = [220.0, 415.0, 0.9]
+    k_flat[13] = [290.0, 415.0, 0.9]
+    k_flat[14] = [290.0, 416.0, 0.9]
+    k_flat[15] = [420.0, 417.0, 0.9]
+    k_flat[16] = [420.0, 417.0, 0.9]
+    s_flat = features.extract_frame_sample(k_flat)
+    expected_ta = float(np.arctan2(80.0, 12.0))
+    assert s_flat.aspect == pytest.approx(5.0)
+    assert s_flat.raw_52[51] == pytest.approx(5.0)
+    assert s_flat.torso_angle == pytest.approx(expected_ta, abs=1e-4)
+    assert abs(s_flat.torso_angle - s_flat.leg_angle) <= 0.30
+    assert tracker._is_horizontal_posture(s_flat, track) is True
+
+    # 2a. Collapsed flat victim with wrist resting 18px (0.069 * scale) below shoulder
+    k_col1 = np.zeros((17, 3), dtype=np.float32)
+    k_col1[0] = [110.0, 400.0, 0.9]
+    k_col1[5] = [140.0, 402.0, 0.9]
+    k_col1[6] = [140.0, 402.0, 0.9]
+    k_col1[7] = [146.0, 412.0, 0.9]
+    k_col1[8] = [146.0, 412.0, 0.9]
+    k_col1[9] = [144.0, 420.0, 0.9]
+    k_col1[10] = [144.0, 420.0, 0.9]
+    k_col1[11] = [220.0, 412.0, 0.9]
+    k_col1[12] = [220.0, 412.0, 0.9]
+    k_col1[13] = [295.0, 417.0, 0.9]
+    k_col1[14] = [295.0, 417.0, 0.9]
+    k_col1[15] = [370.0, 422.0, 0.9]
+    k_col1[16] = [370.0, 422.0, 0.9]
+    s_col1 = features.extract_frame_sample(k_col1)
+    assert s_col1.is_plank_arm_propped is False
+    assert tracker._is_horizontal_posture(s_col1, track) is True
+
+    # 2b. Collapsed floor victim at exact aspect=5.0 (w=240, h=48, arm_dy=36px = 0.15 * scale)
+    k_col2 = np.zeros((17, 3), dtype=np.float32)
+    k_col2[0] = [110.0, 396.0, 0.9]
+    k_col2[5] = [140.0, 400.0, 0.9]
+    k_col2[6] = [140.0, 400.0, 0.9]
+    k_col2[9] = [148.0, 436.0, 0.9]
+    k_col2[10] = [148.0, 436.0, 0.9]
+    k_col2[11] = [215.0, 418.0, 0.9]
+    k_col2[12] = [215.0, 418.0, 0.9]
+    k_col2[13] = [285.0, 430.0, 0.9]
+    k_col2[14] = [285.0, 430.0, 0.9]
+    k_col2[15] = [350.0, 444.0, 0.9]
+    k_col2[16] = [350.0, 444.0, 0.9]
+    s_col2 = features.extract_frame_sample(k_col2)
+    assert s_col2.is_plank_arm_propped is False
+    assert tracker._is_horizontal_posture(s_col2, track) is True
+
+    # 2c. Authentic straight-arm high-plank (arm_dy / scale ~ 0.263) must remain propped=True
+    k_plank = np.zeros((17, 3), dtype=np.float32)
+    k_plank[0] = [398.0, 358.0, 0.9]
+    k_plank[5] = [370.0, 368.0, 0.9]
+    k_plank[6] = [370.0, 368.0, 0.9]
+    k_plank[9] = [372.0, 420.0, 0.9]
+    k_plank[10] = [378.0, 420.0, 0.9]
+    k_plank[11] = [305.0, 392.0, 0.9]
+    k_plank[12] = [305.0, 392.0, 0.9]
+    k_plank[13] = [255.0, 412.0, 0.9]
+    k_plank[14] = [260.0, 412.0, 0.9]
+    k_plank[15] = [200.0, 420.0, 0.9]
+    k_plank[16] = [206.0, 420.0, 0.9]
+    s_plank = features.extract_frame_sample(k_plank)
+    assert s_plank.is_plank_arm_propped is True
+    assert tracker._is_horizontal_posture(s_plank, track) is False
+
+
+def test_cascade_override_metadata_and_gate_clamping(
+    classifier: model_mod.FallBiLSTMClassifier,
+) -> None:
+    """
+    Regression for Finding #3:
+      - Direct `AdaptiveCascadeFallClassifier(..., override_threshold=...)` updates `self.meta`.
+      - `gate_threshold` is clamped to `<= self.meta.threshold` so windows passing `meta.threshold`
+        can never bypass Stage-2 verification.
+    """
+    fast_stub = StubBiLSTMClassifier(classifier, prob_fn=0.15)
+    fast_stub.backend_name = "onnx"
+    fast_stub.device = torch.device("cpu")
+    fast_stub.checkpoint_path = Path("fast.onnx")
+    acc_stub = StubBiLSTMClassifier(classifier, prob_fn=0.02)
+    acc_stub.backend_name = "onnx"
+    acc_stub.device = torch.device("cpu")
+    acc_stub.checkpoint_path = Path("acc.onnx")
+
+    # 1. Direct override_threshold=0.35 updates meta.threshold while keeping gate=0.20
+    cas_norm = edge_runtime.AdaptiveCascadeFallClassifier(
+        fast_clf=fast_stub,
+        accurate_clf=acc_stub,
+        gate_threshold=0.20,
+        override_threshold=0.35,
+        override_frame_stride=3,
+        allow_mps=False,
+    )
+    assert cas_norm.meta.threshold == pytest.approx(0.35)
+    assert cas_norm.meta.frame_stride == 3
+    assert cas_norm.gate_threshold == pytest.approx(0.20)
+
+    # 2. Low override_threshold=0.10 (< gate 0.20) clamps gate_threshold -> 0.10 so p_fast=0.15
+    #    escalates to Stage 2 (returning Stage-2 0.02 instead of unverified Stage-1 0.15 >= 0.10!)
+    cas_low = edge_runtime.AdaptiveCascadeFallClassifier(
+        fast_clf=fast_stub,
+        accurate_clf=acc_stub,
+        gate_threshold=0.20,
+        override_threshold=0.10,
+        allow_mps=False,
+    )
+    assert cas_low.meta.threshold == pytest.approx(0.10)
+    assert cas_low.gate_threshold == pytest.approx(0.10)
+    x = np.zeros((2, 30, 108), dtype=np.float32)
+    probs = cas_low.predict_standardized_batch(x)
+    assert np.allclose(probs, 0.02)
+    assert cas_low.cascade_stats()["stage2_escalated_samples"] == 2
+
+    # 3. Invalid override_seq_len mismatched with loaded Stage-1/Stage-2 raises ValueError
+    with pytest.raises(ValueError, match="override_seq_len"):
+        edge_runtime.AdaptiveCascadeFallClassifier(
+            fast_clf=fast_stub,
+            accurate_clf=acc_stub,
+            override_seq_len=15,
+            allow_mps=False,
+        )
+
+
+def test_trt_io_ordering_attn_nan_sanitization_and_batch_chunking(
+    classifier: model_mod.FallBiLSTMClassifier,
+) -> None:
+    """
+    Regression for Finding #4:
+      - `_resolve_named_io_outputs` handles reversed `["attn_weights", "probs"]` and rank fallback.
+      - `TensorRTFallClassifier.predict_with_explanation` sanitizes NaN/Inf in `attn`.
+      - `TensorRTFallClassifier._run_trt` chunks batches exceeding `_profile_max_batch`.
+    """
+    assert edge_runtime._resolve_named_io_outputs(["attn_weights", "probs"]) == (
+        "probs",
+        "attn_weights",
+    )
+    assert edge_runtime._resolve_named_io_outputs(
+        ["out_a", "out_b"], [(4, 30), (4,)]
+    ) == ("out_b", "out_a")
+
+    trt_clf = edge_runtime.TensorRTFallClassifier.__new__(edge_runtime.TensorRTFallClassifier)
+    trt_clf.meta = classifier.meta
+    trt_clf.proj_feature_weights = np.ones(108, dtype=np.float32)
+    trt_clf._profile_max_batch = 3
+    trt_clf._fixed_seq_len = 30
+    seen_chunk_sizes: list[int] = []
+
+    def _fake_chunk(arr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        bsz, seq_t = arr.shape[0], arr.shape[1]
+        seen_chunk_sizes.append(bsz)
+        probs = np.full((bsz,), 0.6, dtype=np.float32)
+        attn = np.full((bsz, seq_t), 1.0 / seq_t, dtype=np.float32)
+        attn[0, 0] = np.nan
+        attn[0, 1] = np.inf
+        return probs, attn
+
+    trt_clf._run_trt_chunk = _fake_chunk  # type: ignore[method-assign]
+    x7 = np.ones((7, 30, 108), dtype=np.float32)
+    probs, attn, joints = trt_clf.predict_with_explanation(x7)
+    assert seen_chunk_sizes == [3, 3, 1]
+    assert probs.shape == (7,) and attn.shape == (7, 30) and joints.shape == (7, 17)
+    assert np.all(np.isfinite(probs)) and np.all(np.isfinite(attn)) and np.all(np.isfinite(joints))
+    with pytest.raises(ValueError, match="fixed seq_len=30"):
+        trt_clf.predict_with_explanation(np.zeros((1, 20, 108), dtype=np.float32))
+
+
+def test_load_fall_classifier_backend_sibling_resolution_and_static_onnx_meta_validation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Regressions for Findings #5 & #6a:
+      - `load_fall_classifier("<stem>.onnx", backend="pytorch")` resolves sibling `.pt`.
+      - `load_fall_classifier("<stem>.pt", backend="tensorrt")` discovers sibling `.trt`/`.plan`.
+      - `OnnxFallClassifier` rejects static `seq_len` mismatch at init and reorders outputs by name.
+      - `_parse_edge_metadata` rejects negative `std`, invalid `seq_len`/`frame_stride`/`temperature`,
+        and falls back cleanly on NaN `proj_feature_weights`.
+    """
+    # 1. Sibling .pt resolution when backend="pytorch" is paired with an .onnx path
+    v2_src = ROOT_DIR / "fall_bilstm_v2.pt"
+    pt_copy = tmp_path / "demo_model.pt"
+    pt_copy.write_bytes(v2_src.read_bytes())
+    fake_onnx = tmp_path / "demo_model.onnx"
+    fake_onnx.write_bytes(b"not-a-pickle-onnx-payload")
+
+    pt_clf = edge_runtime.load_fall_classifier(fake_onnx, device="cpu", backend="pytorch")
+    assert isinstance(pt_clf, model_mod.FallBiLSTMClassifier)
+    assert pt_clf.checkpoint_path == pt_copy
+
+    orphan_onnx = tmp_path / "no_sibling.onnx"
+    orphan_onnx.write_bytes(b"onnx-only")
+    with pytest.raises(FileNotFoundError, match="no_sibling.pt"):
+        edge_runtime.load_fall_classifier(orphan_onnx, device="cpu", backend="pytorch")
+
+    # 2. Sibling .trt / .plan discovery for backend="tensorrt"
+    trt_plan = tmp_path / "demo_model.plan"
+    trt_plan.write_bytes(b"fake-trt-plan")
+    seen_engine_paths: list[Path] = []
+    monkeypatch.setattr(
+        edge_runtime,
+        "TensorRTFallClassifier",
+        lambda engine_path, **_kw: seen_engine_paths.append(Path(engine_path)) or SimpleNamespace(
+            checkpoint_path=Path(engine_path)
+        ),
+    )
+    _ = edge_runtime.load_fall_classifier(pt_copy, backend="tensorrt")
+    assert seen_engine_paths == [trt_plan]
+
+    # 3. _parse_edge_metadata strict validation
+    base_meta = {
+        "feature_dim": 108,
+        "raw_dim": 52,
+        "mean": [0.0] * 108,
+        "std": [1.0] * 108,
+        "threshold": 0.5,
+        "seq_len": 30,
+        "frame_stride": 2,
+        "temperature": 1.0,
+    }
+    for bad_key, bad_val in (
+        ("std", [-0.1] + [1.0] * 107),
+        ("seq_len", 0),
+        ("frame_stride", 0),
+        ("temperature", 0.0),
+    ):
+        corrupt = dict(base_meta)
+        corrupt[bad_key] = bad_val
+        with pytest.raises(ValueError):
+            edge_runtime._parse_edge_metadata(corrupt, tmp_path / "bad.meta.json")
+
+    nan_proj_meta = dict(base_meta)
+    nan_proj_meta["proj_feature_weights"] = [float("nan")] * 108
+    _, proj_w = edge_runtime._parse_edge_metadata(nan_proj_meta, tmp_path / "nan_proj.meta.json")
+    assert proj_w.shape == (108,) and np.allclose(proj_w, 1.0)
+
+    # 4. OnnxFallClassifier static seq_len guard + named output reordering
+    fake_ort = SimpleNamespace(
+        get_available_providers=lambda: ["CPUExecutionProvider"],
+        GraphOptimizationLevel=SimpleNamespace(ORT_ENABLE_ALL=99),
+        SessionOptions=lambda: SimpleNamespace(
+            graph_optimization_level=0, intra_op_num_threads=1, inter_op_num_threads=1
+        ),
+    )
+
+    class _StaticFakeSession:
+        def __init__(self, _path, sess_options=None, providers=None):
+            pass
+
+        def get_providers(self):
+            return ["CPUExecutionProvider"]
+
+        def get_inputs(self):
+            return [SimpleNamespace(name="input", shape=["batch", 30, 108])]
+
+        def get_outputs(self):
+            # Deliberately reversed output order!
+            return [
+                SimpleNamespace(name="attn_weights", shape=["batch", 30]),
+                SimpleNamespace(name="probs", shape=["batch"]),
+            ]
+
+        def get_modelmeta(self):
+            return SimpleNamespace(custom_metadata_map={})
+
+    fake_ort.InferenceSession = _StaticFakeSession
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+    monkeypatch.setattr(
+        edge_runtime, "_load_sidecar_or_embedded_metadata", lambda _p, _s: dict(base_meta)
+    )
+    ox_ok = edge_runtime.OnnxFallClassifier(fake_onnx, device="cpu")
+    assert ox_ok._output_names == ["probs", "attn_weights"]
+    with pytest.raises(ValueError, match="static seq_len=30"):
+        edge_runtime.OnnxFallClassifier(fake_onnx, device="cpu", override_seq_len=20)
+    with pytest.raises(ValueError, match="static seq_len=30"):
+        ox_ok.predict_standardized_batch(np.zeros((1, 20, 108), dtype=np.float32))
+
+
+def test_ensemble_member_normalization_validation(tmp_path: Path) -> None:
+    """
+    Regression for Finding #6b:
+      - Ensemble members with `mean: None` / `std: None` fall back cleanly to top-level stats.
+      - Ensemble members with NaN, negative `std`, or mismatched-shape stats raise `ValueError`.
+    """
+    net = model_mod.ImprovedBiLSTM(in_dim=108, hidden=16, dropout=0.1)
+    sd = net.state_dict()
+    base_mean = np.zeros(108, dtype=np.float32)
+    base_std = np.ones(108, dtype=np.float32)
+
+    def _save_ens(name: str, m_mean: object, m_std: object) -> Path:
+        p = tmp_path / name
+        torch.save(
+            {
+                "is_ensemble": True,
+                "model_type": "improved_bilstm",
+                "mean": base_mean,
+                "std": base_std,
+                "threshold": 0.5,
+                "seq_len": 30,
+                "frame_stride": 2,
+                "feature_dim": 108,
+                "raw_dim": 52,
+                "cfg": {"hidden": 16, "dropout": 0.1},
+                "members": [
+                    {
+                        "model_type": "improved_bilstm",
+                        "cfg": {"hidden": 16, "dropout": 0.1},
+                        "state_dict": sd,
+                        "mean": m_mean,
+                        "std": m_std,
+                        "temperature": 1.0,
+                        "weight": 1.0,
+                    }
+                ],
+            },
+            p,
+        )
+        return p
+
+    # None falls back to top-level mean/std without poisoning predictions with NaN
+    p_none = _save_ens("ens_none.pt", None, None)
+    clf_ok = model_mod.FallBiLSTMClassifier(p_none, device="cpu")
+    probs = clf_ok.predict_standardized_batch(np.zeros((2, 30, 108), dtype=np.float32))
+    assert probs.shape == (2,) and np.all(np.isfinite(probs))
+
+    # Corrupt member stats must raise ValueError at load time
+    for fname, bad_m, bad_s in (
+        ("ens_nan.pt", np.full(108, np.nan, dtype=np.float32), base_std),
+        ("ens_neg_std.pt", base_mean, np.full(108, -1.0, dtype=np.float32)),
+        ("ens_shape.pt", np.zeros(64, dtype=np.float32), base_std),
+    ):
+        p_bad = _save_ens(fname, bad_m, bad_s)
+        with pytest.raises(ValueError, match="ensemble member"):
+            model_mod.FallBiLSTMClassifier(p_bad, device="cpu")

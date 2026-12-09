@@ -822,10 +822,34 @@ class FallBiLSTMClassifier:
                 m_net.eval()
                 self.members.append(m_net)
 
-                m_mean = np.asarray(m_dict.get("mean", mean), dtype=np.float32).reshape(-1)
-                m_std = np.maximum(
-                    np.asarray(m_dict.get("std", std), dtype=np.float32).reshape(-1), 1e-6
+                raw_m_mean = m_dict.get("mean")
+                raw_m_std = m_dict.get("std")
+                m_mean = (
+                    mean
+                    if raw_m_mean is None
+                    else np.asarray(raw_m_mean, dtype=np.float32).reshape(-1)
                 )
+                m_std_raw = (
+                    std
+                    if raw_m_std is None
+                    else np.asarray(raw_m_std, dtype=np.float32).reshape(-1)
+                )
+                if m_mean.shape != (feature_dim,) or m_std_raw.shape != (feature_dim,):
+                    raise ValueError(
+                        f"Invalid ensemble member mean/std shape in {self.checkpoint_path}: "
+                        f"expected ({feature_dim},), got mean={m_mean.shape}, std={m_std_raw.shape}."
+                    )
+                if not np.all(np.isfinite(m_mean)) or not np.all(np.isfinite(m_std_raw)):
+                    raise ValueError(
+                        f"Invalid ensemble member normalization stats in {self.checkpoint_path}: "
+                        "mean and std must contain only finite values."
+                    )
+                if np.any(m_std_raw < 0.0):
+                    raise ValueError(
+                        f"Invalid ensemble member normalization stats in {self.checkpoint_path}: "
+                        "std must be non-negative."
+                    )
+                m_std = np.maximum(m_std_raw, 1e-6)
                 # Affine transform from reference-standardized x to member-standardized x_k:
                 # x_k = x * (std / m_std) + (mean - m_mean) / m_std
                 scale_k = torch.from_numpy((std / m_std).astype(np.float32)).to(self.device)
